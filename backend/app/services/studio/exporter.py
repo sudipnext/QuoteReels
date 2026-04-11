@@ -46,9 +46,10 @@ def _build_scene_video(
     scene,
     target: tuple[int, int],
     fps: int,
+    timeline_duration: Optional[float] = None,
 ) -> VideoFileClip:
     w, h = target
-    dur = float(scene.duration_sec)
+    dur = float(timeline_duration if timeline_duration is not None else scene.duration_sec)
     if scene.video_file:
         src = root / scene.video_file
         if src.is_file():
@@ -128,9 +129,26 @@ def export_studio_mp4(
         font,
     )
 
+    audio_durs: list[float] = []
+    for sc in project.scenes:
+        ad = 0.0
+        if sc.audio_file:
+            ap = root / sc.audio_file
+            if ap.is_file():
+                ac = AudioFileClip(str(ap))
+                try:
+                    ad = float(ac.duration)
+                finally:
+                    try:
+                        ac.close()
+                    except Exception:
+                        pass
+        audio_durs.append(ad)
+
     v_clips: List[VideoFileClip] = []
     for i, sc in enumerate(project.scenes):
-        clip = _build_scene_video(root, sc, target, fps)
+        eff = max(float(sc.duration_sec), audio_durs[i])
+        clip = _build_scene_video(root, sc, target, fps, timeline_duration=eff)
         if sc.transition == "fade" and i > 0:
             clip = clip.with_effects([FadeIn(0.35)])
         if sc.transition == "fade" and i < len(project.scenes) - 1:
@@ -151,17 +169,17 @@ def export_studio_mp4(
     )
 
     audio_segments = []
-    for sc in project.scenes:
+    for i, sc in enumerate(project.scenes):
         if not sc.audio_file:
             continue
         ap = root / sc.audio_file
         if not ap.is_file():
             continue
         a = AudioFileClip(str(ap))
-        need = float(sc.duration_sec)
-        if a.duration < need:
+        need = max(float(sc.duration_sec), audio_durs[i], float(a.duration))
+        if a.duration < need - 1e-3:
             a = a.with_effects([AudioLoop(duration=need)])
-        elif a.duration > need:
+        elif a.duration > need + 1e-3:
             a = a.subclipped(0, need)
         audio_segments.append(a)
 

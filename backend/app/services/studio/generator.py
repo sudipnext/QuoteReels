@@ -100,16 +100,36 @@ def _pick_stock_url(
 
 
 def _fit_scene_durations(scenes: list[SceneModel], target: float) -> list[SceneModel]:
-    """Scale scene lengths so the timeline sums to ``target`` (export trims stock to each duration)."""
+    """Adjust scene lengths toward ``target`` total without shrinking below TTS length (no voice clip)."""
     if not scenes or target <= 0.5:
         return scenes
-    cur = sum(float(s.duration_sec) for s in scenes)
-    if cur <= 0.01:
+    pad = 0.15
+    floors: list[float] = []
+    for s in scenes:
+        tts = float(s.tts_duration_sec or 0.0)
+        if tts > 0.05:
+            floors.append(max(0.45, tts + pad))
+        else:
+            floors.append(max(0.45, float(s.duration_sec)))
+    min_sum = sum(floors)
+    if sum(float(s.duration_sec) for s in scenes) <= 0.01:
         return scenes
-    scale = float(target) / cur
-    new_durs = [max(0.55, float(s.duration_sec) * scale) for s in scenes]
+    n = len(scenes)
+    if target + 0.01 < min_sum:
+        new_durs = list(floors)
+    else:
+        extra = float(target) - min_sum
+        slack = [max(0.0, float(s.duration_sec) - f) for s, f in zip(scenes, floors, strict=True)]
+        slack_sum = sum(slack)
+        if slack_sum < 1e-6:
+            add = extra / n
+            new_durs = [f + add for f in floors]
+        else:
+            new_durs = [f + extra * (sl / slack_sum) for f, sl in zip(floors, slack, strict=True)]
+    new_durs = [max(floors[i], float(new_durs[i])) for i in range(n)]
     diff = float(target) - sum(new_durs)
-    new_durs[-1] = max(0.55, new_durs[-1] + diff)
+    if abs(diff) > 1e-4:
+        new_durs[-1] = max(floors[-1], new_durs[-1] + diff)
     t = 0.0
     out: list[SceneModel] = []
     for s, d in zip(scenes, new_durs, strict=True):
@@ -249,6 +269,7 @@ class StudioProjectService:
                 sc.model_copy(
                     update={
                         "duration_sec": dur,
+                        "tts_duration_sec": float(audio_dur),
                         "start_sec": t_cursor,
                         "video_file": rel_video,
                         "audio_file": rel_audio,
@@ -272,27 +293,30 @@ class StudioProjectService:
         text_layers: list[TextLayerModel] = []
         for i, sc in enumerate(scenes_out):
             raw_scene = (raw.get("scenes") or [])[i] if i < len(raw.get("scenes") or []) else {}
-            ax = float(raw_scene.get("text_anchor_x", 0.5))
-            ay = float(raw_scene.get("text_anchor_y", 0.35))
-            x = max(40.0, min(1000.0, ax * 1080.0 - 450.0))
-            y = max(40.0, min(1700.0, ay * 1920.0 - 40.0))
             hw = raw_scene.get("highlight_words") or []
             if isinstance(hw, str):
                 hw = [w.strip() for w in hw.split(",") if w.strip()]
             if not isinstance(hw, list):
                 hw = []
+            vo = (sc.voiceover or "").strip()
+            sub_text = vo[:520] if vo else (sc.overlay or " ").strip()[:200]
+            if not sub_text.strip():
+                sub_text = " "
+            # Bottom safe-area subtitles (voice-aligned: same window as scene audio).
             text_layers.append(
                 TextLayerModel(
                     id=f"overlay_{sc.id}",
-                    text=sc.overlay or sc.voiceover[:80],
-                    x=x,
-                    y=y,
-                    width=900.0,
-                    fontSize=56 if sc.phase == "hook" else 44,
+                    text=sub_text,
+                    x=100.0,
+                    y=1540.0,
+                    width=880.0,
+                    fontSize=34 if len(sub_text) > 140 else 38,
                     start=sc.start_sec,
                     end=sc.start_sec + sc.duration_sec,
                     zIndex=20 + i,
                     highlightWords=[str(w) for w in hw][:12],
+                    strokeWidth=4,
+                    shadowBlur=14,
                     animation="fade"
                     if sc.transition == "fade"
                     else "pop"

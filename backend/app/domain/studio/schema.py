@@ -44,6 +44,8 @@ class SceneModel(BaseModel):
     voiceover: str = ""
     visual_keywords: str = ""
     duration_sec: float = 4.0
+    """Measured narration length from TTS (seconds). Timeline must not shrink below this + pad."""
+    tts_duration_sec: float = 0.0
     start_sec: float = 0.0
     transition: Literal["cut", "fade", "zoom"] = "fade"
     video_file: Optional[str] = None

@@ -52,8 +52,8 @@ Output ONLY one JSON object (no markdown). Schema:
     {{
       "id": "s1",
       "phase": "hook|body|cta",
-      "overlay": "BIG on-screen text, few words",
-      "voiceover": "exact words the narrator will speak for this beat",
+      "overlay": "optional short label (legacy); on-screen captions use voiceover",
+      "voiceover": "exact words the narrator speaks; same text is shown as bottom subtitles",
       "visual_keywords": "2-5 english words for stock video search",
       "duration_sec": 3.0,
       "transition": "cut|fade|zoom",
@@ -66,7 +66,7 @@ Output ONLY one JSON object (no markdown). Schema:
 Rules:
 - Total scenes: 4–8. Total duration: sum(duration_sec) must match the user's target when provided; otherwise aim for 18–35 seconds total.
 - hook phase: 1–2 scenes, body: 2–5, cta: 1 scene.
-- overlay must be punchy; voiceover may be fuller sentences.
+- voiceover is the single source for TTS and on-screen subtitles (readable lines, ~1–3 sentences per scene).
 - visual_keywords: concrete visuals (e.g. "city sunrise runner", "ocean waves").
 - text_anchor_* are relative 0–1 positions for suggested text placement (y: 0 top).
 - Use valid JSON only."""

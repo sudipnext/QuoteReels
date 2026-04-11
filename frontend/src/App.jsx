@@ -519,15 +519,18 @@ export default function App() {
       }
       playheadRef.current = t
       const { index: si, localT: lt } = sceneIndexAtTime(project, t)
+      const sceneChanged = si !== prevSceneIdxRef.current
       const v = videoRef.current
       if (v) {
         const d = safeMediaDuration(v)
-        if (d != null && Math.abs(v.currentTime - lt) > 0.028) safeSetCurrentTime(v, lt)
+        if (d != null && Math.abs(v.currentTime - lt) > 0.045) safeSetCurrentTime(v, lt)
       }
       const vo = voiceRef.current
       if (vo && vo.src) {
         const vd = safeMediaDuration(vo)
-        if (vd != null && Math.abs(vo.currentTime - lt) > 0.08) safeSetCurrentTime(vo, lt)
+        // Loose sync: constant micro-seeks on <audio> cause crackle in many browsers.
+        if (sceneChanged) safeSetCurrentTime(vo, lt)
+        else if (vd != null && Math.abs(vo.currentTime - lt) > 0.42) safeSetCurrentTime(vo, lt)
       }
       const mu = musicRef.current
       if (mu && musicSrc && musicMetaLoaded) {
@@ -537,15 +540,14 @@ export default function App() {
             totalT > 0.1 && md + 0.05 < totalT
               ? t % md
               : Math.min(t, md - 0.04)
-          if (Number.isFinite(target) && Math.abs(mu.currentTime - target) > 0.22) {
+          if (Number.isFinite(target) && Math.abs(mu.currentTime - target) > 0.5) {
             safeSetCurrentTime(mu, target)
           }
         }
       }
-      const sceneChanged = si !== prevSceneIdxRef.current
       if (sceneChanged) prevSceneIdxRef.current = si
       const uiGap = now - lastPlayheadUiMs.current
-      if (sceneChanged || uiGap >= 100) {
+      if (sceneChanged || uiGap >= 140) {
         lastPlayheadUiMs.current = now
         setPlayhead(t)
       }
@@ -666,11 +668,18 @@ export default function App() {
     })
   }, [])
 
+  const sceneVoiceFloorSec = useCallback((sc) => {
+    const tts = Number(sc?.tts_duration_sec)
+    if (Number.isFinite(tts) && tts > 0.05) return Math.max(0.45, tts + 0.12)
+    return 0.45
+  }, [])
+
   const setSceneDuration = (idx, val) => {
     setProject((p) => {
       if (!p) return p
       const scenes = [...p.scenes]
-      const next = Math.max(0.45, Number(val) || 0.45)
+      const floor = sceneVoiceFloorSec(scenes[idx])
+      const next = Math.max(floor, Number(val) || floor)
       scenes[idx] = { ...scenes[idx], duration_sec: next }
       return syncTimelineFromScenes({ ...p, scenes })
     })
@@ -1057,9 +1066,9 @@ export default function App() {
           <h2>2 · Editor</h2>
           {!project ? (
             <p className="muted-p">
-              Generate a project to preview 9:16 with overlays, stock video, and synced voiceover.
-              Stock video stays muted in the preview; voice and music use the volume sliders. If the
-              browser blocks autoplay, press Play once to hear audio.
+              Generate a project to preview 9:16 with stock video, synced voiceover, and subtitles
+              (same text as the narration). Stock stays muted in the preview; voice and music use the
+              sliders. If autoplay is blocked, press Play once.
             </p>
           ) : (
             <>
@@ -1071,7 +1080,7 @@ export default function App() {
               </p>
               <div className="editor-stack">
               <div className={`canvas-shell ${loading && loadingMode !== 'upload' ? 'busy' : ''}`}>
-                <video ref={videoRef} playsInline muted loop={false} />
+                <video ref={videoRef} playsInline muted loop={false} preload="auto" />
                 <div className="canvas-vignette" aria-hidden />
                 <Stage
                   ref={stageRef}
@@ -1254,7 +1263,11 @@ export default function App() {
                         type="button"
                         className={i === sceneIndex ? 'timeline-seg active' : 'timeline-seg'}
                         style={{ width: `${w}%` }}
-                        title={s.visual_keywords || s.id}
+                        title={
+                          (s.voiceover || '').slice(0, 120) ||
+                          s.visual_keywords ||
+                          s.id
+                        }
                         onClick={() => {
                           let t = 0
                           for (let j = 0; j < i; j++) t += Number(project.scenes[j].duration_sec) || 0
@@ -1267,21 +1280,34 @@ export default function App() {
                   })}
                 </div>
                 <div className="scene-durations dock-durations">
-                  {project.scenes.map((s, i) => (
-                    <label key={s.id} className="scene-dur">
-                      <span>{s.phase || `Scene ${i + 1}`}</span>
-                      <input
-                        type="number"
-                        min={0.45}
-                        max={90}
-                        step={0.1}
-                        value={Number(s.duration_sec).toFixed(2)}
-                        onChange={(e) => setSceneDuration(i, e.target.value)}
-                      />
-                      <span className="muted-inline">sec</span>
-                    </label>
-                  ))}
+                  {project.scenes.map((s, i) => {
+                    const vMin = sceneVoiceFloorSec(s)
+                    return (
+                      <label key={s.id} className="scene-dur">
+                        <span>{s.phase || `Scene ${i + 1}`}</span>
+                        <input
+                          type="number"
+                          min={vMin}
+                          max={90}
+                          step={0.1}
+                          value={Number(s.duration_sec).toFixed(2)}
+                          onChange={(e) => setSceneDuration(i, e.target.value)}
+                        />
+                        <span className="muted-inline">sec</span>
+                        {vMin > 0.46 ? (
+                          <span className="muted-inline" title="Cannot go below recorded TTS length">
+                            {' '}
+                            (min {vMin.toFixed(2)})
+                          </span>
+                        ) : null}
+                      </label>
+                    )
+                  })}
                 </div>
+                <p className="hint timeline-dur-hint">
+                  Stock video loops or trims to each scene; voice uses the full narration clip. Do
+                  not shorten a scene below the minimum or the voice would be cut in export.
+                </p>
               </div>
               </div>
 
