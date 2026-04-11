@@ -1,0 +1,11 @@
+.git
+**/.venv
+**/node_modules
+**/__pycache__
+*.py[cod]
+*.egg-info
+.agents
+frontend/dist
+.env
+*.log
+output

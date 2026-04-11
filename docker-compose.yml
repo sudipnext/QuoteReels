@@ -1,0 +1,44 @@
+# Run from repository root (where this file lives).
+# Requires a `.env` file at the repo root with your API keys (see README).
+#
+#   docker compose up --build
+#
+# Frontend: http://localhost:5173  ·  API docs: http://localhost:8000/docs
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    # Edge TTS, Groq, stock APIs need working DNS (avoids "Temporary failure in name resolution")
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+      - 1.1.1.1
+      - 1.0.0.1
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./.env:/repo/.env:ro
+      - studio-output:/repo/output
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    ports:
+      - "5173:5173"
+    environment:
+      API_PROXY_TARGET: http://backend:8000
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  studio-output:

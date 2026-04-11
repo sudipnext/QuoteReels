@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "skills": {
+    "fastapi-templates": {
+      "source": "wshobson/agents",
+      "sourceType": "github",
+      "computedHash": "8fdfb9bad6aef892b4f16ef3b07ef5eea3b0497d37eeaeddb07244d657cc8711"
+    },
+    "ui-ux-pro-max": {
+      "source": "kimny1143/claude-code-template",
+      "sourceType": "github",
+      "computedHash": "e122b7731727f01dfa62f24151fa8265f65aa5573524dab4a4f343e12783c5a3"
+    },
+    "viral-hook-creator": {
+      "source": "ognjengt/founder-skills",
+      "sourceType": "github",
+      "computedHash": "d49ef28322d64d5f9bdd29f2702c9fce8a558bed441c9a009482f2798d32ba47"
+    }
+  }
+}

@@ -2,9 +2,9 @@
 
 ![QuoteReels](https://img.shields.io/badge/QuoteReels-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Python](https://img.shields.io/badge/python-3.6%2B-blue)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
-QuoteReels is a powerful Flask application that automates the creation of short-form video content. It fetches random or custom quotes, analyzes them using the Gemini AI API, downloads relevant background videos from Coverr, Pexels, or Pixabay, and generates a professional video output with AI voiceover.
+QuoteReels is a FastAPI + React stack that automates the creation of short-form video content. It fetches random or custom quotes, analyzes them using the Gemini AI API, downloads relevant background videos from Coverr, Pexels, or Pixabay, and generates a professional video output with AI voiceover.
 
 ## ✨ Features
 
@@ -29,19 +29,17 @@ QuoteReels is a powerful Flask application that automates the creation of short-
    cd QuoteReels
    ```
 
-3. **Create and activate a virtual environment (recommended):**
-   ```bash
-   python -m venv env
-   source env/bin/activate  # On Windows: env\Scripts\activate
-   ```
+3. **Install [uv](https://docs.astral.sh/uv/getting-started/installation/)** (if you do not already have it).
 
-4. **Install the required dependencies:**
+4. **Create a virtual environment and install dependencies** (Python code and `pyproject.toml` live in `backend/`):
    ```bash
-   pip install -r requirements.txt
+   cd backend
+   uv sync
    ```
+   This reads `backend/pyproject.toml` and `backend/uv.lock`, creates `backend/.venv`, and installs dependencies.
 
 5. **Set up environment variables:**
-   Create a `.env` file in the root directory with the following variables:
+   Create a `.env` file in the **repository root** (next to `backend/` and `frontend/`) with the following variables:
    ```
    GEMINI_API_KEY=your_gemini_api_key
    COVERR_API_KEY=your_coverr_api_key
@@ -51,49 +49,49 @@ QuoteReels is a powerful Flask application that automates the creation of short-
 
 ## 📋 Usage
 
-### Running the Application
+### React frontend (recommended UI)
 
-To start the application, execute:
-
-```bash
-python app.py
-```
-
-This will:
-1. Serve a web UI at `http://localhost:5000`
-2. Allow you to generate videos from random or custom quotes
-3. Let you choose the video provider (Coverr, Pexels, Pixabay) and AI voice
-4. Preview and download your generated videos
-
-### API Endpoints
-
-- `GET /get-random-quote` — Fetch a random quote
-- `POST /generate-video` — Generate a video from a quote (random or custom)
-- `POST /generate-video-custom` — Generate a video from a custom quote
-- `GET /list/voices` — List available AI voices
-- `GET /api/videos` — List generated videos
-- `GET /api/videos/<filename>` — Stream a generated video
-- `GET /api/download/<filename>` — Download a generated video
-
-### Advanced Usage
-
-- **Custom Quotes**: Enter your own quote and author in the web UI
-- **Voice Selection**: Choose from a wide range of AI voices (male/female, multiple languages)
-- **Video Provider**: Select between Coverr, Pexels, or Pixabay for background video matching
-
-## 🧪 Testing
-
-Run the test suite to ensure everything is working correctly:
+From the repository root:
 
 ```bash
-pytest
+cd frontend
+npm install
+npm run dev
 ```
 
-Or run individual test modules:
+The Vite dev server proxies `/api` to `http://127.0.0.1:8000` (FastAPI). Start the API from `backend/` (see below).
+
+### FastAPI studio (port 8000)
+
+From `backend/`:
 
 ```bash
-pytest tests/test_analyzer.py
+uv run uvicorn asgi:app --reload --host 0.0.0.0 --port 8000
 ```
+
+Or from the repository root:
+
+```bash
+uv run --directory backend uvicorn asgi:app --reload --host 0.0.0.0 --port 8000
+```
+
+### Studio API
+
+Interactive docs: `http://127.0.0.1:8000/docs`. Main surface is under **`/api/v1/studio`** (generate, load/save project, export, asset files).
+
+### Docker (backend + frontend)
+
+From the **repository root**, with a **`.env`** file next to `docker-compose.yml` (same keys as in step 5 above):
+
+```bash
+docker compose up --build
+```
+
+- **Frontend:** http://localhost:5173 — Vite proxies `/api` to the `backend` service.
+- **API docs:** http://localhost:8000/docs  
+- Generated studio assets persist in the **`studio-output`** Docker volume under `/repo/output` in the backend container.
+
+If the backend logs **DNS / name resolution** errors (for example Edge TTS to `speech.platform.bing.com`), `docker-compose.yml` sets public DNS (`8.8.8.8`). On locked-down networks, replace those with your resolver or use a `docker-compose.override.yml`.
 
 ## 🤝 Contributing
 
@@ -117,8 +115,7 @@ We welcome contributions to QuoteReels! Here's how you can help:
 ### Contribution Guidelines
 
 - Follow the existing code style and conventions
-- Add/update tests for any new functionality
-- Make sure your code passes all tests
+- Add tests (e.g. `pytest`) when you introduce automated coverage
 - Keep pull requests focused on a single topic
 - Document any new functions, classes or modules
 - Update the README if necessary
@@ -129,7 +126,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## 🙏 Acknowledgements
 
-- [Flask](https://flask.palletsprojects.com/) - Web framework
+- [FastAPI](https://fastapi.tiangolo.com/) - Web framework
 - [Gemini AI](https://ai.google.dev/gemini-api) - AI analysis
 - [Coverr](https://coverr.co/) - Video resources
 - [Pexels](https://pexels.com/) - Video resources

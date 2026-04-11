@@ -1,0 +1,43 @@
+[project]
+name = "quotereels"
+version = "0.1.0"
+description = "FastAPI backend for short quote videos with AI analysis and voiceover"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "google-generativeai==0.8.4",
+    "moviepy==2.1.2",
+    "numpy==2.2.4",
+    "pillow==10.4.0",
+    "python-dotenv==1.1.0",
+    "requests==2.32.3",
+    "tqdm==4.67.1",
+    "edge-tts>=6.1.0",
+    "groq>=0.9.0",
+    "soundfile>=0.12.1",
+    "pydantic-settings>=2.6.0",
+]
+
+[dependency-groups]
+# KittenTTS is ONNX-first and runs on CPU ([KittenML/KittenTTS](https://github.com/KittenML/KittenTTS)).
+# spaCy → curated-transformers still pulls ``torch``; without a CPU index Linux resolves the default
+# CUDA stack (nvidia-*). Pin ``torch`` here and route it through the official CPU wheel index
+# ([uv + PyTorch](https://docs.astral.sh/uv/guides/integration/pytorch/)).
+studio-tts = [
+    "torch==2.10.0",
+    "kittentts @ https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.uv]
+package = false
