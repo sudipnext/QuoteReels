@@ -1,18 +1,63 @@
 # QuoteReels Studio
 
-QuoteReels turns a prompt into an editable short video with narration and timed captions. It can assemble stock footage or draw an animated whiteboard explainer, then export an H.264/AAC MP4.
+**An open-source AI reel generator and video editor for short-form video.** Turn a prompt into a narrated video for Instagram Reels, TikTok, or YouTube Shorts. Generate a first cut with real stock footage or animated whiteboard drawings, refine it in the timeline, and export an MP4.
 
-## Run locally
+![QuoteReels Whiteboard demo showing two cups side by side, followed by a glass with animated steam and an arrow that appears on cue](docs/whiteboard-demo.gif)
 
-Use Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22.12 or newer, and FFmpeg with `ffprobe`, `libx264`, and `libass`. On Debian or Ubuntu the `ffmpeg` and `fonts-dejavu-core` packages cover rendering.
+*Silent excerpt from a Whiteboard reel generated and exported in QuoteReels.*
 
-Create a root `.env` with the providers you plan to use. Keep this file local.
+## What you can make
+
+- **Stock footage reels** with clips from Pexels, Pixabay, and Coverr. You can also upload your own footage and start with a blank timeline.
+- **Animated whiteboard explainers** with original drawings generated for each scene. Drawings and optional arrows reveal as the narrator mentions them.
+- **Narrated, captioned videos** with editable captions and a music track you can mix with the voiceover. Local Kokoro narration can supply word timings for captions and drawings.
+- **Vertical, square, or landscape MP4s** with a timeline editor for splitting, trimming, reordering, cropping, resizing, and repositioning clips.
+
+## Quick start
+
+Clone the repository and start it with Docker Compose.
+
+```sh
+git clone https://github.com/sudipnext/QuoteReels.git
+cd QuoteReels
+touch .env
+docker compose up --build
+```
+
+With Podman and a Compose provider, use `podman compose up --build` in the last step. The `studio-output` volume keeps your projects between runs.
+
+Open the editor, select **Stock**, and click **Try sample**. The bundled sample works with an empty `.env`, so you can try the timeline and export before setting up any provider keys. [Open QuoteReels Studio](http://127.0.0.1:5173/)
+
+For your first reel from a prompt, [configure a text model and your preferred footage providers](#configure-generation). Choose **Whiteboard** to generate drawings without a stock footage API.
+
+## Make and edit a reel
+
+1. Describe what the reel should cover. Pick **Stock** or **Whiteboard**, choose an aspect ratio, and click **Generate reel**.
+2. Select a scene and scrub the timeline. Use **Split**, **Trim in**, or **Trim out** at the playhead. Drag clips to reorder them. You can also duplicate, delete, or add clips and undo changes.
+3. Open **Clip** to crop, scale, move, or replace footage. **Fit inside** preserves the shot’s proportions while you move or resize it in the frame.
+4. Open **Captions** to edit the text or adjust its style. Open **Audio** to add music and mix it with the narration. Set voice, length, and opening pause in **Advanced configuration** before generating.
+5. Click **Save**, then **Export MP4**. Export at the original resolution or select 720p in **Advanced configuration**.
+
+The default frame is 9:16. Exports use H.264 video and AAC audio. Projects and exports live under `output/studio/` on a native install.
+
+## Configure generation
+
+Add keys for the providers you use to the root `.env`. Run `docker compose up -d` again to apply the changes to your containers, or restart the API on a native install. Keep `.env` local.
 
 ```dotenv
+OPENROUTER_API_KEY=
 PEXELS_API_KEY=
 PIXABAY_API_KEY=
 COVERR_API_KEY=
 ```
+
+- **Prompt planning and Whiteboard drawings** use an OpenAI-compatible Chat Completions endpoint. OpenRouter defaults to DeepSeek V4.1 Flash. Override it with `OPENROUTER_MODEL`, or set `MODEL_PROVIDER=openai` with `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` for another compatible endpoint. [Default OpenRouter model](https://openrouter.ai/deepseek/deepseek-v4.1-flash)
+- **Stock footage** uses the providers whose keys you supply. Add one stock key to start, or upload your own clips in the editor.
+- **Without a text model**, QuoteReels uses your prompt text as narration. Whiteboard uses handwritten text callouts when drawing generation is unavailable.
+
+## Run without containers
+
+Use Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22.12 or newer, and FFmpeg with `ffprobe`, `libx264`, and `libass`. On Debian or Ubuntu the `ffmpeg` and `fonts-dejavu-core` packages cover rendering.
 
 Start the API from the repository root.
 
@@ -29,21 +74,9 @@ npm ci
 npm run dev -- --host 127.0.0.1
 ```
 
-Open [the studio](http://127.0.0.1:5173/) or [the API documentation](http://127.0.0.1:8000/docs). With a built frontend present at API startup, FastAPI also serves it at [the studio UI mount](http://127.0.0.1:8000/studio-ui/).
+Open the editor or explore the API. If `frontend/dist` exists when the API starts, FastAPI also serves that build. [Studio](http://127.0.0.1:5173/) · [API docs](http://127.0.0.1:8000/docs) · [Built studio](http://127.0.0.1:8000/studio-ui/)
 
-## Make and edit a reel
-
-1. Describe what the reel should cover. Pick **Stock** for real footage or **Whiteboard** for animated illustrations, labels, and arrows. Choose the aspect ratio, then click **Generate reel**. **Try sample** opens a ready-to-edit project.
-2. Select a scene and scrub the timeline. Use **Split**, **Trim in**, or **Trim out** to cut at the playhead. Drag clips to reorder them, or use the scene arrows. The toolbar also has duplicate, delete, undo, redo, and **Add clip**. Start from an empty timeline by uploading a clip.
-3. Use **Clip** to crop, scale, move, or replace footage. **Fit inside** lets you shrink a shot and place it within the frame. Drag the preview to move it and use its corner handle to resize.
-4. Use **Captions** to edit a caption segment and style the reel’s captions. Use **Audio** to add a music track and mix it with narration. Change the opening pause under **Advanced configuration** before generation.
-5. Click **Save** to keep your edits. Export at the original resolution or choose 720p in **Advanced configuration**. Click **Export MP4**, then **Download MP4**.
-
-The default frame is 9:16. Square and landscape reels are also supported. Uploaded and downloaded footage keeps its aspect ratio when cropped or fitted. **Advanced configuration** holds voice, delivery, length, opening pause, and stock preferences. Whiteboard creates fresh vector drawings from each scene's narration and uses word timings to reveal them. Arrows appear when the scene calls for a connection. Whiteboard scenes render locally and share the same timeline and export tools. Projects and MP4s are stored under `output/studio/`.
-
-## Optional providers
-
-The prompt planner drafts a script through the OpenAI-compatible Chat Completions API. Set `OPENROUTER_API_KEY` to use [DeepSeek V4.1 Flash](https://openrouter.ai/deepseek/deepseek-v4.1-flash), the default OpenRouter model. To select another OpenRouter model, set `OPENROUTER_MODEL`. For a different compatible endpoint, set `MODEL_PROVIDER=openai` along with `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. When no model is configured, the built-in scene planner uses the prompt text for narration.
+## Voice options
 
 Auto narration prefers local **Kokoro** when configured. Its English presets are Heart, Bella, and Michael. Kokoro reads across scene boundaries in one narration track and supplies predicted word timings for the edit and captions. Other available engines include local KittenTTS, local Piper, and online Edge voices.
 
@@ -74,8 +107,14 @@ backend/.venv/bin/python -m piper.download_voices --data-dir output/voices en_US
 
 Set `PIPER_MODEL_PATH=output/voices/en_US-ljspeech-medium.onnx` in the root `.env` and restart the API. See the [Piper voice documentation](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/VOICES.md).
 
-## Compose
+## Contribute
 
-From the repository root, run `docker compose up --build` or `podman compose up --build` on a system with a working Compose provider and container runtime. The Compose configuration exposes the editor on port 5173 and the API on port 8000. The `studio-output` volume keeps projects between runs.
+Have a bug report or an idea for the editor? Share the steps to reproduce it or tell us what you were trying to make. [Open a GitHub issue](https://github.com/sudipnext/QuoteReels/issues/new)
 
-The stock sample includes a photograph of Lago di Braies by [Luca Bravo](https://unsplash.com/photos/ESkw2ayO2As), with a crop and slow push-in. The generation screens use the Sprinting and Levitate animations from [Pablo Stanley’s CC0 Open Doodles](https://www.opendoodles.com/about). QuoteReels is distributed under the [MIT License](LICENSE).
+## License and credits
+
+QuoteReels is distributed under the [MIT License](LICENSE).
+
+The Stock sample uses a Lago di Braies photograph with a crop and slow push-in. [Luca Bravo on Unsplash](https://unsplash.com/photos/ESkw2ayO2As)
+
+The generation screens use the Sprinting and Levitate animations. [Pablo Stanley’s CC0 Open Doodles](https://www.opendoodles.com/about)
