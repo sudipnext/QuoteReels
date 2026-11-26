@@ -2,9 +2,12 @@
 
 **An open-source AI reel generator and video editor for short-form video.** Turn a prompt into a narrated video for Instagram Reels, TikTok, or YouTube Shorts. Generate a first cut with real stock footage or animated whiteboard drawings, refine it in the timeline, and export an MP4.
 
-![QuoteReels Whiteboard demo showing two cups side by side, followed by a glass with animated steam and an arrow that appears on cue](docs/whiteboard-demo.gif)
+| Stock footage | Whiteboard animation |
+| --- | --- |
+| ![Stock demo that cuts between three mountain hiking clips with timed captions](docs/stock-demo.webp) | ![Whiteboard demo that compares two cups and then draws steam and an arrow on cue](docs/whiteboard-demo.gif) |
+| A short hiking story made with real stock clips. | A short explainer with drawings that reveal as the narrator speaks. |
 
-*Silent excerpt from a Whiteboard reel generated and exported in QuoteReels.*
+*Both previews are silent excerpts from reels generated and exported in QuoteReels.*
 
 ## What you can make
 
@@ -116,5 +119,7 @@ Have a bug report or an idea for the editor? Share the steps to reproduce it or 
 QuoteReels is distributed under the [MIT License](LICENSE).
 
 The Stock sample uses a Lago di Braies photograph with a crop and slow push-in. [Luca Bravo on Unsplash](https://unsplash.com/photos/ESkw2ayO2As)
+
+The Stock demo uses three clips from Pexels. [Sergio Raffa](https://www.pexels.com/video/hiker-exploring-mountain-trail-with-dog-34700249/) · [Ravi Kant](https://www.pexels.com/video/a-person-standing-on-top-of-a-mountain-with-their-arms-outstretched-28185282/) · [Ahmed](https://www.pexels.com/video/hiker-exploring-misty-mountain-trail-31640241/)
 
 The generation screens use the Sprinting and Levitate animations. [Pablo Stanley’s CC0 Open Doodles](https://www.opendoodles.com/about)
