@@ -32,6 +32,10 @@ class StudioHealthResponse(BaseModel):
         description="Selectable Kitten TTS v0.8 model checkpoints (CPU).",
     )
     api_version: str
+    stock_sources: list[str] = Field(default_factory=list)
+    idea_writing: bool = False
+    local_narration: bool = False
+    kokoro_voices: dict[str, str] = Field(default_factory=dict)
 
 
 class StudioGenerateResponse(BaseModel):

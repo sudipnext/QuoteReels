@@ -84,7 +84,7 @@ import random
 import re
 from typing import Dict, List, Optional
 
-from app.infrastructure.llm.gemini import GeminiAPI
+from app.infrastructure.llm.openai_compatible import TextModelClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -93,14 +93,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-"""
-This analyzer should be able to get the random quote USING THE GEMINI and then with that text along with it should call the coverr api to get the all video categories and then it should try to match the category description with the quote and then make sense of the category and then call the gemini api to compare and give me the proper video category and then it should finally call the coverr api video api to get the video download url and then return the video url.
-"""
-
-
 class CoverrAnalyzer:
     def __init__(self):
-        self.gemini = GeminiAPI()
+        self.text_model = TextModelClient()
         self.coverr = CoverrAPI()
 
     def _extract_minimal_info(self, category: Dict) -> Dict:
@@ -196,7 +191,7 @@ Valid category ids (reply with ONLY the id string on the left of the colon, noth
 
 {lines}"""
 
-        return self.gemini.analyze_content(prompt)
+        return self.text_model.analyze_content(prompt)
 
     def get_video_url(self, quote: str) -> Dict[str, str]:
         """Get most relevant video URLs for the given quote"""
@@ -226,7 +221,7 @@ Previous reply: {raw!r}
 Quote: "{quote}"
 Reply with only one valid id from the list above."""
 
-                raw2 = self.gemini.analyze_content(retry_prompt)
+                raw2 = self.text_model.analyze_content(retry_prompt)
                 category_id = self._normalize_llm_id(raw2)
 
             if category_id not in valid_ids:

@@ -1,1357 +1,575 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Stage, Layer, Text, Group, Transformer } from 'react-konva'
+import { useEffect, useRef, useState } from 'react'
+import {
+  ArrowDownToLine, ArrowUpRight, Captions, ChevronDown, CircleAlert, Clapperboard, Film, LoaderCircle, PenLine,
+  Plus, RectangleHorizontal, RectangleVertical, Save, SlidersHorizontal, Sparkles, Square, WandSparkles,
+} from 'lucide-react'
+import Inspector from './Inspector'
+import Preview from './Preview'
+import Timeline from './Timeline'
+import { API, clamp, json, RATIOS, request, resolveFormat, SOURCE_NAMES, updateFormat, updateTimeline } from './studio'
+import { duplicateScene, frameTime, insertClip, MIN_CLIP, splitScene, trimScene } from './timelineEdits'
+import generatingGif from './assets/generating.gif'
+import generatingWhiteboardGif from './assets/generating-whiteboard.gif'
 import './App.css'
 
-const API = import.meta.env.VITE_API_URL || ''
-const STUDIO_API = `${API}/api/v1/studio`
-
-const CANVAS_W = 360
-const CANVAS_H = 640
-const CANON_W = 1080
-const CANON_H = 1920
-const S = CANVAS_W / CANON_W
-
-const JOB_STEPS = [
-  'Shaping script & scene beats',
-  'Synthesizing voiceover',
-  'Pulling stock footage',
-  'Stitching project & overlays',
+const PROJECT_KEY = 'quotereels.current-project'
+const RATIO_ICONS = { vertical: RectangleVertical, square: Square, landscape: RectangleHorizontal }
+const VIDEO_MODES = [
+  { id: 'stock', name: 'Stock', icon: Film, description: 'Edit real stock footage into a reel' },
+  { id: 'whiteboard', name: 'Whiteboard', icon: PenLine, description: 'Animate drawn scenes, labels, and arrows' },
 ]
 
-/** Matches ``KittenML/kitten-tts-mini-0.8`` built-ins; health API may override order. */
-const KITTEN_VOICES_DEFAULT = [
-  'Bella',
-  'Bruno',
-  'Hugo',
-  'Jasper',
-  'Kiki',
-  'Leo',
-  'Luna',
-  'Rosie',
-]
-
-/** Aligned with backend ``KITTEN_MODEL_OPTIONS``; ``/studio/health`` may override. */
-const KITTEN_MODELS_DEFAULT = [
-  { id: 'KittenML/kitten-tts-mini-0.8', label: 'Mini (~80M) — best quality' },
-  { id: 'KittenML/kitten-tts-micro-0.8', label: 'Micro (~40M)' },
-  { id: 'KittenML/kitten-tts-nano-0.8-fp32', label: 'Nano FP32 (~15M)' },
-  { id: 'KittenML/kitten-tts-nano-0.8-int8', label: 'Nano int8 (~25 MB) — may be unstable' },
-]
-
-function fileUrl(projectId, filename) {
-  if (!projectId || !filename) return ''
-  return `${STUDIO_API}/file/${projectId}/${encodeURIComponent(filename)}`
-}
-
-/** Scene stock + TTS + optional music paths we mirror into browser blob URLs for smooth editing. */
-function collectStudioMediaFiles(p) {
-  if (!p?.id) return []
-  const names = new Set()
-  for (const s of p.scenes || []) {
-    if (s.video_file) names.add(s.video_file)
-    if (s.audio_file) names.add(s.audio_file)
+function rememberProject(id) {
+  const url = new URL(window.location.href)
+  if (id) {
+    localStorage.setItem(PROJECT_KEY, id)
+    url.searchParams.set('project', id)
+  } else {
+    localStorage.removeItem(PROJECT_KEY)
+    url.searchParams.delete('project')
   }
-  if (p.audio?.music_file) names.add(p.audio.music_file)
-  return [...names]
+  window.history.replaceState(null, '', url)
 }
 
-function studioMediaCacheKey(p) {
-  if (!p?.id) return ''
-  const files = collectStudioMediaFiles(p).sort().join('|')
-  return `${p.id}|${files}`
+function Composer({ settings, change, generate, task, health, quality, changeQuality }) {
+  return (
+    <section className="panel composer-panel" aria-label="Reel setup">
+      <div className="panel-header"><h2><Sparkles size={17} /> Reel setup</h2></div>
+      <form className="composer-form" onSubmit={(event) => { event.preventDefault(); generate() }}>
+        <div className="composer-fields">
+          <label className="field prompt-field">
+            <span>Prompt</span>
+            <textarea value={settings.prompt} maxLength={4000}
+              placeholder="Describe the reel you want to make…"
+              onChange={(event) => change({ prompt: event.target.value })} />
+          </label>
+          <div className="creative-options">
+            <fieldset className="format-field">
+              <legend>Video style</legend>
+              <div className="format-options mode-options">
+                {VIDEO_MODES.map((mode) => {
+                  const Icon = mode.icon
+                  return <button key={mode.id} type="button" aria-pressed={settings.video_mode === mode.id} title={mode.description}
+                    onClick={() => change({ video_mode: mode.id })}><Icon size={15} />{mode.name}</button>
+                })}
+              </div>
+            </fieldset>
+            <fieldset className="format-field">
+              <legend>Aspect ratio</legend>
+              <div className="format-options ratio-options">
+                {Object.entries(RATIOS).map(([value, ratio]) => {
+                  const Icon = RATIO_ICONS[value]
+                  return <button key={value} type="button" aria-pressed={settings.format === value} aria-label={`${ratio.name} ${ratio.label}`}
+                    title={ratio.name} onClick={() => change({ format: value })}><Icon size={15} />{ratio.label}</button>
+                })}
+              </div>
+            </fieldset>
+          </div>
+          <details className="advanced">
+            <summary><span><SlidersHorizontal size={15} /> Advanced configuration</span><ChevronDown size={16} /></summary>
+            <div className="advanced-fields">
+              <label className="field">
+                <span>Narration</span>
+                <select value={settings.voice} onChange={(event) => change({ voice: event.target.value })}>
+                  <option value="auto">{health?.kokoro_voices?.af_heart ? 'Auto · Kokoro Heart' : 'Auto · neural voice'}</option>
+                  {Object.entries(health?.kokoro_voices || {}).map(([id, label]) =>
+                    <option key={id} value={`kokoro:${id}`}>{label} · Kokoro</option>)}
+                  <option value="ava">Ava · US English</option>
+                  <option value="andrew">Andrew · US English</option>
+                  <option value="sonia">Sonia · UK English</option>
+                  <option value="none">No narration</option>
+                </select>
+              </label>
+              <label className="field"><span>Opening pause</span>
+                <select value={settings.opening_pause_sec} onChange={(event) => change({ opening_pause_sec: event.target.value })}>
+                  <option value="auto">Auto · 0.45 seconds</option><option value={0}>None</option>
+                  <option value={0.75}>0.75 seconds</option><option value={1}>1 second</option>
+                </select>
+              </label>
+              {settings.voice !== 'none' && <label className="field"><span>Delivery</span>
+                <select value={settings.voice_style} onChange={(event) => change({ voice_style: event.target.value })}>
+                  <option value="auto">Auto</option>
+                  <option value="calm">Natural</option><option value="energetic">Upbeat</option><option value="dramatic">Cinematic</option>
+                </select>
+              </label>}
+              <label className="field"><span>Tone</span>
+                <select value={settings.tone} onChange={(event) => change({ tone: event.target.value })}>
+                  <option value="auto">Auto · follow prompt</option>
+                  <option value="motivational">Motivational</option><option value="storytelling">Storytelling</option>
+                  <option value="educational">Educational</option><option value="viral">Punchy</option>
+                </select>
+              </label>
+              {settings.video_mode === 'stock' && <label className="field"><span>Preferred stock source</span>
+                <select value={settings.stock_provider} onChange={(event) => change({ stock_provider: event.target.value })}>
+                  <option value="auto">Auto</option>
+                  {Object.entries(SOURCE_NAMES).map(([value, name]) =>
+                    <option key={value} value={value} disabled={health && !health.stock_sources?.includes(value)}>{name}</option>)}
+                </select>
+              </label>}
+              <label className="field"><span>{settings.video_mode === 'stock' ? 'Footage keywords' : 'Drawing keywords'}</span>
+                <input value={settings.visual_hint} maxLength={100} placeholder="Auto · follow prompt" onChange={(event) => change({ visual_hint: event.target.value })} />
+              </label>
+              <label className="field"><span>Target length</span>
+                <select value={settings.duration} onChange={(event) => change({ duration: event.target.value })}>
+                  <option value="">Auto · follow prompt</option><option value="15">15 seconds</option>
+                  <option value="30">30 seconds</option><option value="45">45 seconds</option><option value="60">60 seconds</option>
+                </select>
+              </label>
+              <label className="field"><span>Export resolution</span>
+                <select value={quality} disabled={!!task} onChange={(event) => changeQuality(event.target.value)}>
+                  <option value="auto">Auto · original size</option>
+                  <option value="full">1080p</option><option value="hd">720p</option>
+                </select>
+              </label>
+            </div>
+          </details>
+        </div>
+        <button className="button generate-button" disabled={!!task || settings.prompt.trim().length < 3} type="submit">
+          {task === 'Generating reel' ? <LoaderCircle className="spinner" size={17} /> : <WandSparkles size={17} />}
+          {task === 'Generating reel' ? 'Generating reel…' : 'Generate reel'}
+        </button>
+      </form>
+    </section>
+  )
 }
 
-/** HTMLMediaElement.volume must stay in [0, 1] or browsers throw IndexSizeError. */
-function clampUnitVolume(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return 1
-  return Math.min(1, Math.max(0, n))
+const defaults = {
+  prompt: '', video_mode: 'stock', format: 'vertical', voice: 'auto',
+  voice_style: 'auto', tone: 'auto', stock_provider: 'auto', visual_hint: '', duration: '', opening_pause_sec: 'auto',
 }
 
-function safeMediaDuration(el) {
-  const d = el?.duration
-  if (!Number.isFinite(d) || d <= 0) return null
-  return d
-}
+const emptyHistory = (project = null) => ({ project, past: [], future: [], group: null, at: 0 })
 
-function safeSetCurrentTime(el, t) {
-  if (!el) return
-  const d = safeMediaDuration(el)
-  let x = Number(t)
-  if (!Number.isFinite(x)) return
-  if (d != null) x = Math.min(Math.max(0, x), Math.max(0, d - 0.04))
-  else x = Math.max(0, x)
-  try {
-    el.currentTime = x
-  } catch {
-    /* seek may fail before metadata */
-  }
-}
-
-function totalDuration(project) {
-  if (!project?.scenes?.length) return 0
-  return project.scenes.reduce((a, s) => a + (Number(s.duration_sec) || 0), 0)
-}
-
-function sceneIndexAtTime(project, t) {
-  let acc = 0
-  for (let i = 0; i < project.scenes.length; i++) {
-    const d = Number(project.scenes[i].duration_sec) || 0
-    if (t < acc + d) return { index: i, start: acc, localT: t - acc }
-    acc += d
-  }
-  const last = project.scenes.length - 1
-  return {
-    index: Math.max(0, last),
-    start: acc - (Number(project.scenes[last]?.duration_sec) || 0),
-    localT: Number(project.scenes[last]?.duration_sec) || 0,
-  }
-}
-
-function syncTimelineFromScenes(project) {
-  let t = 0
-  const scenes = project.scenes.map((s) => {
-    const d = Math.max(0.45, Number(s.duration_sec) || 4)
-    const next = { ...s, start_sec: t, duration_sec: d }
-    t += d
-    return next
-  })
-  const textLayers = project.textLayers.map((L) => {
-    const sceneId = L.id.startsWith('overlay_') ? L.id.slice('overlay_'.length) : null
-    const scene = sceneId ? scenes.find((x) => x.id === sceneId) : null
-    if (!scene) return L
-    return {
-      ...L,
-      start: scene.start_sec,
-      end: scene.start_sec + scene.duration_sec,
-    }
-  })
-  return { ...project, scenes, textLayers }
-}
-
-function previewTextMotion(L, playhead) {
-  const start = L.start || 0
-  const end = L.end || start + 1
-  const local = playhead - start
-  const left = end - playhead
-  const anim = L.animation || 'fade'
-  let opacity = 1
-  let scale = 1
-  let yOff = 0
-  const fadeIn = 0.38
-  const fadeOut = 0.42
-  if (anim === 'fade') {
-    opacity = Math.max(0, Math.min(1, local / fadeIn, left / fadeOut))
-  } else if (anim === 'slide') {
-    const p = Math.min(1, local / 0.55)
-    const ease = 1 - (1 - p) ** 3
-    yOff = (1 - ease) * 56
-    opacity = Math.max(0, Math.min(1, local / 0.18, left / fadeOut))
-  } else if (anim === 'pop') {
-    const p = Math.min(1, local / 0.32)
-    scale = 0.78 + 0.22 * Math.sin((p * Math.PI) / 2)
-    opacity = Math.max(0, Math.min(1, local / 0.14, left / fadeOut))
-  }
-  return { opacity, scale, yOff }
+function GenerationProgress({ sample, videoMode }) {
+  const message = sample ? 'Loading the sample reel' : 'Creating your reel'
+  const detail = videoMode === 'whiteboard' ? 'Drawing scenes and preparing narration' : 'Preparing footage and narration'
+  return (
+    <div className="generation-overlay" role="status" aria-live="polite" aria-atomic="true">
+      <div className="generation-card">
+        <div className="generation-illustration" aria-hidden="true">
+          <img src={videoMode === 'whiteboard' ? generatingWhiteboardGif : generatingGif} alt="" width="112" height="84" />
+          <WandSparkles className="generation-still" size={31} />
+        </div>
+        <strong>{message}</strong>
+        <span>{detail}</span>
+      </div>
+    </div>
+  )
 }
 
 export default function App() {
-  const [prompt, setPrompt] = useState(
-    'A 20-second reel about building a morning routine that actually sticks.',
-  )
-  const [tone, setTone] = useState('motivational')
-  const [voiceStyle, setVoiceStyle] = useState('calm')
-  /** kitten: local Kitten first, Edge on failure; edge: Edge only */
-  const [ttsProvider, setTtsProvider] = useState('kitten')
-  const [kittenAvailable, setKittenAvailable] = useState(null)
-  const [kittenVoices, setKittenVoices] = useState(KITTEN_VOICES_DEFAULT)
-  const [kittenVoice, setKittenVoice] = useState('Jasper')
-  const [kittenModels, setKittenModels] = useState(KITTEN_MODELS_DEFAULT)
-  const [kittenModel, setKittenModel] = useState(KITTEN_MODELS_DEFAULT[0].id)
-  const [stock, setStock] = useState('pexels')
-  const [targetDurationSec, setTargetDurationSec] = useState(28)
-  const [loading, setLoading] = useState(false)
-  const [loadingMode, setLoadingMode] = useState('idle')
-  const [jobPhase, setJobPhase] = useState(0)
-  const [jobProgress, setJobProgress] = useState(0)
-  const [err, setErr] = useState('')
-  const [project, setProject] = useState(null)
-  const [selectedId, setSelectedId] = useState(null)
+  const [settings, setSettings] = useState(defaults)
+  const [health, setHealth] = useState(null)
+  const [history, setHistory] = useState(() => emptyHistory())
+  const project = history.project
+  const [activeTab, setTab] = useState('clip')
   const [playhead, setPlayhead] = useState(0)
   const [playing, setPlaying] = useState(false)
+  const [task, setTask] = useState('')
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [exportLink, setExportLink] = useState('')
-  const [audioMuted, setAudioMuted] = useState(false)
-  const [musicMetaLoaded, setMusicMetaLoaded] = useState(false)
-  /** filename → blob: URL (revoked when project/media set changes) */
-  const [localMediaUrls, setLocalMediaUrls] = useState({})
+  const [quality, setQuality] = useState('auto')
+  const [generationMode, setGenerationMode] = useState('stock')
+  const positionRef = useRef(0)
+  const revision = useRef(0)
+  const taskLock = useRef(false)
 
-  const videoRef = useRef(null)
-  const voiceRef = useRef(null)
-  const musicRef = useRef(null)
-  const localTRef = useRef(0)
-  const playheadRef = useRef(0)
-  const totalRef = useRef(0)
-  const playingRef = useRef(false)
-  const prevSceneIdxRef = useRef(0)
-  const lastPlayheadUiMs = useRef(0)
-  const stageRef = useRef(null)
-  const layerRef = useRef(null)
-  const trRef = useRef(null)
-
-  const total = useMemo(() => totalDuration(project), [project])
-  const { index: sceneIndex, localT } = useMemo(
-    () => (project ? sceneIndexAtTime(project, playhead) : { index: 0, localT: 0 }),
-    [project, playhead],
-  )
-
-  const scene = project?.scenes?.[sceneIndex]
+  const total = project?.scenes.reduce((sum, scene) => sum + scene.duration_sec, 0) || 0
+  const activeScene = project?.scenes.find((scene) => playhead < scene.start_sec + scene.duration_sec) || project?.scenes.at(-1)
+  const ratio = RATIOS[project ? resolveFormat(project) : settings.format]
+  const projectMode = project ? (project.meta?.video_mode || 'stock') : settings.video_mode
+  const missingVisuals = project?.scenes.filter((scene) => !scene.video_file).length || 0
+  const missingVoice = project?.meta?.narration_requested && project.scenes.filter((scene) => scene.voiceover && !scene.audio_file).length
+  const generating = task === 'Generating reel' || task === 'Loading sample'
 
   useEffect(() => {
-    localTRef.current = localT
-  }, [localT])
-
-  useEffect(() => {
-    playheadRef.current = playhead
-  }, [playhead])
-
-  useEffect(() => {
-    totalRef.current = total
-  }, [total])
-
-  useEffect(() => {
-    playingRef.current = playing
-  }, [playing])
-
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        const res = await fetch(`${STUDIO_API}/health`)
-        const data = await res.json().catch(() => ({}))
-        if (!cancelled) {
-          setKittenAvailable(Boolean(data.kitten_available))
-          if (Array.isArray(data.kitten_voices) && data.kitten_voices.length) {
-            setKittenVoices(data.kitten_voices)
-          }
-          if (Array.isArray(data.kitten_models) && data.kitten_models.length) {
-            const normalized = data.kitten_models
-              .filter((c) => c && typeof c.id === 'string')
-              .map((c) => ({
-                id: c.id,
-                label: typeof c.label === 'string' && c.label.trim() ? c.label : c.id,
-              }))
-            if (normalized.length) setKittenModels(normalized)
-          }
-        }
-      } catch {
-        if (!cancelled) setKittenAvailable(false)
-      }
-    })()
-    return () => {
-      cancelled = true
+    let alive = true
+    request('/health').then((result) => { if (alive) setHealth(result) }).catch(() => {})
+    const directId = new URLSearchParams(window.location.search).get('project')
+    const id = directId || localStorage.getItem(PROJECT_KEY)
+    if (id) {
+      request(`/project/${encodeURIComponent(id)}`).then(({ project: saved }) => {
+        if (!alive || revision.current) return
+        setHistory(emptyHistory(saved))
+        rememberProject(saved.id)
+        setSettings((previous) => ({
+          ...previous, prompt: saved.meta?.prompt || '', video_mode: saved.meta?.video_mode === 'whiteboard' ? 'whiteboard' : 'stock',
+          format: resolveFormat(saved), stock_provider: saved.meta?.stock_provider || 'auto',
+          opening_pause_sec: [0, 0.75, 1].includes(saved.meta?.opening_pause_sec) ? String(saved.meta.opening_pause_sec) : 'auto',
+          voice: saved.meta?.narration_requested === false ? 'none'
+            : saved.tts_provider === 'kokoro' && saved.meta.kokoro_voice ? `kokoro:${saved.meta.kokoro_voice}`
+            : saved.tts_provider === 'edge' && saved.meta.edge_voice ? saved.meta.edge_voice : 'auto',
+        }))
+      }).catch((exception) => { if (alive && !revision.current && directId) setError(exception.message) })
     }
+    return () => { alive = false }
   }, [])
 
   useEffect(() => {
-    if (!kittenVoices.includes(kittenVoice)) {
-      setKittenVoice(kittenVoices[0] || 'Jasper')
-    }
-  }, [kittenVoices, kittenVoice])
-
-  useEffect(() => {
-    const ids = kittenModels.map((m) => m.id)
-    if (!ids.includes(kittenModel)) {
-      setKittenModel(ids[0] || KITTEN_MODELS_DEFAULT[0].id)
-    }
-  }, [kittenModels, kittenModel])
-
-  const studioMediaKey = useMemo(() => studioMediaCacheKey(project), [project])
-
-  const projectKittenModelLabel = useMemo(() => {
-    const id = project?.kitten_model
-    if (!id) return null
-    return kittenModels.find((m) => m.id === id)?.label ?? id
-  }, [project?.kitten_model, kittenModels])
-
-  useEffect(() => {
-    if (!studioMediaKey) {
-      setLocalMediaUrls((prev) => {
-        Object.values(prev).forEach((u) => URL.revokeObjectURL(u))
-        return {}
-      })
-      return undefined
-    }
-    const bar = studioMediaKey.indexOf('|')
-    const pid = bar === -1 ? studioMediaKey : studioMediaKey.slice(0, bar)
-    const files =
-      bar === -1 ? [] : studioMediaKey.slice(bar + 1).split('|').filter(Boolean)
-    let cancelled = false
-
-    ;(async () => {
-      const next = {}
-      await Promise.all(
-        files.map(async (name) => {
-          try {
-            const res = await fetch(fileUrl(pid, name))
-            if (!res.ok) return
-            const blob = await res.blob()
-            if (cancelled) return
-            next[name] = URL.createObjectURL(blob)
-          } catch {
-            /* ignore */
-          }
-        }),
-      )
-      if (cancelled) {
-        Object.values(next).forEach((u) => URL.revokeObjectURL(u))
-        return
-      }
-      setLocalMediaUrls((prev) => {
-        Object.values(prev).forEach((u) => URL.revokeObjectURL(u))
-        return next
-      })
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [studioMediaKey])
-
-  const videoSrc = useMemo(() => {
-    if (!project?.id || !scene?.video_file) return ''
-    return localMediaUrls[scene.video_file] || fileUrl(project.id, scene.video_file)
-  }, [project?.id, scene?.video_file, localMediaUrls])
-
-  const voiceSrc = useMemo(() => {
-    if (!project?.id || !scene?.audio_file) return ''
-    return localMediaUrls[scene.audio_file] || fileUrl(project.id, scene.audio_file)
-  }, [project?.id, scene?.audio_file, localMediaUrls])
-
-  const musicSrc = useMemo(() => {
-    if (!project?.id || !project.audio?.music_file) return ''
-    const n = project.audio.music_file
-    return localMediaUrls[n] || fileUrl(project.id, n)
-  }, [project?.id, project?.audio?.music_file, localMediaUrls])
-
-  const mediaPrefetchPending = useMemo(() => {
-    if (!project) return false
-    const files = collectStudioMediaFiles(project)
-    return files.length > 0 && files.some((n) => !localMediaUrls[n])
-  }, [project, localMediaUrls])
-
-  const visibleLayers = useMemo(() => {
-    if (!project?.textLayers) return []
-    return project.textLayers.filter(
-      (L) => playhead >= (L.start || 0) && playhead < (L.end || 0),
-    )
-  }, [project, playhead])
-
-  useEffect(() => {
-    if (!loading) {
-      setJobProgress(100)
-      return undefined
-    }
-    if (loadingMode === 'upload') {
-      setJobProgress(55)
-      setJobPhase(0)
-      return undefined
-    }
-    if (loadingMode === 'export') {
-      setJobPhase(3)
-      setJobProgress(8)
-      const id = window.setInterval(() => {
-        setJobProgress((x) => {
-          if (x >= 98) return x
-          return Math.min(98, x + 1.1 + Math.random() * 0.6)
-        })
-      }, 2200)
-      return () => window.clearInterval(id)
-    }
-    setJobProgress(6)
-    setJobPhase(0)
-    const id = window.setInterval(() => {
-      setJobPhase((p) => Math.min(JOB_STEPS.length - 1, p + 1))
-      setJobProgress((x) => Math.min(90, x + 5 + Math.random() * 4))
-    }, 1700)
-    return () => window.clearInterval(id)
-  }, [loading, loadingMode])
-
-  useEffect(() => {
-    const v = videoRef.current
-    if (!v || !videoSrc) return
-    v.src = videoSrc
-    v.load()
-  }, [videoSrc])
-
-  useEffect(() => {
-    const v = videoRef.current
-    if (!v) return
-    if (playingRef.current) return
-    safeSetCurrentTime(v, localT)
-  }, [localT, sceneIndex, playing])
-
-  useEffect(() => {
-    const vo = voiceRef.current
-    if (!vo || !voiceSrc) return
-    if (vo.getAttribute('data-src') !== voiceSrc) {
-      vo.setAttribute('data-src', voiceSrc)
-      vo.src = voiceSrc
-      vo.load()
-    }
-  }, [voiceSrc])
-
-  useEffect(() => {
-    const m = musicRef.current
-    if (!m || !musicSrc) {
-      setMusicMetaLoaded(false)
-      return
-    }
-    if (m.getAttribute('data-src') !== musicSrc) {
-      m.setAttribute('data-src', musicSrc)
-      m.src = musicSrc
-      m.load()
-      setMusicMetaLoaded(false)
-    }
-  }, [musicSrc])
-
-  useEffect(() => {
-    const vo = voiceRef.current
-    if (!vo || !voiceSrc) return
-    if (playingRef.current) return
-    safeSetCurrentTime(vo, localT)
-  }, [localT, voiceSrc, sceneIndex, playing])
-
-  useEffect(() => {
-    const m = musicRef.current
-    if (!m || !musicSrc || !musicMetaLoaded) return
-    if (playingRef.current) return
-    const dur = safeMediaDuration(m)
-    if (!dur || dur <= 0.1) return
-    const t =
-      total > 0.1 && dur + 0.05 < total
-        ? playhead % dur
-        : Math.min(playhead, dur - 0.04)
-    if (!Number.isFinite(t)) return
-    try {
-      if (Math.abs(m.currentTime - t) > 0.14) safeSetCurrentTime(m, t)
-    } catch {
-      /* ignore */
-    }
-  }, [playhead, musicSrc, musicMetaLoaded, total, playing])
-
-  useEffect(() => {
-    const v = videoRef.current
-    const vo = voiceRef.current
-    const mu = musicRef.current
-    if (!v) return
-    const vv = clampUnitVolume(project?.audio?.voiceVolume ?? 1)
-    const mv = clampUnitVolume(project?.audio?.musicVolume ?? 0.18)
-    v.muted = true
-    if (vo) {
-      vo.muted = audioMuted
-      vo.volume = vv
-    }
-    if (mu) {
-      mu.muted = audioMuted
-      mu.volume = mv
-    }
-  }, [audioMuted, project?.audio?.voiceVolume, project?.audio?.musicVolume])
-
-  useEffect(() => {
-    const v = videoRef.current
-    const vo = voiceRef.current
-    const mu = musicRef.current
-    if (!v) return
-    let cancelled = false
-    const tick = async () => {
-      if (!playing) {
-        v.pause()
-        vo?.pause()
-        mu?.pause()
-        return
-      }
-      // Stock preview video: stay paused and drive currentTime from the timeline RAF loop only.
-      // Calling play() here fights manual seeks and causes visible stutter.
-      v.pause()
-      if (cancelled) return
-      if (vo && voiceSrc) {
-        try {
-          await vo.play()
-        } catch {
-          /* ignore */
-        }
-      }
-      if (cancelled) return
-      if (mu && musicSrc) {
-        try {
-          await mu.play()
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    tick()
-    return () => {
-      cancelled = true
-    }
-  }, [playing, videoSrc, voiceSrc, musicSrc, audioMuted])
-
-  useEffect(() => {
-    if (!playing || !project) return
-    let raf
-    let last = performance.now()
-    lastPlayheadUiMs.current = last
-    prevSceneIdxRef.current = sceneIndexAtTime(project, playheadRef.current).index
+    if (!playing || !total) return undefined
+    let frame
+    let before = performance.now()
     const tick = (now) => {
-      const dt = (now - last) / 1000
-      last = now
-      let t = playheadRef.current + dt
-      const totalT = totalRef.current
-      if (totalT <= 0.01) {
-        raf = requestAnimationFrame(tick)
-        return
-      }
-      if (t >= totalT) {
-        playheadRef.current = 0
-        setPlaying(false)
-        setPlayhead(0)
-        return
-      }
-      playheadRef.current = t
-      const { index: si, localT: lt } = sceneIndexAtTime(project, t)
-      const sceneChanged = si !== prevSceneIdxRef.current
-      const v = videoRef.current
-      if (v) {
-        const d = safeMediaDuration(v)
-        if (d != null && Math.abs(v.currentTime - lt) > 0.045) safeSetCurrentTime(v, lt)
-      }
-      const vo = voiceRef.current
-      if (vo && vo.src) {
-        const vd = safeMediaDuration(vo)
-        // Loose sync: constant micro-seeks on <audio> cause crackle in many browsers.
-        if (sceneChanged) safeSetCurrentTime(vo, lt)
-        else if (vd != null && Math.abs(vo.currentTime - lt) > 0.42) safeSetCurrentTime(vo, lt)
-      }
-      const mu = musicRef.current
-      if (mu && musicSrc && musicMetaLoaded) {
-        const md = safeMediaDuration(mu)
-        if (md != null && md > 0.1) {
-          const target =
-            totalT > 0.1 && md + 0.05 < totalT
-              ? t % md
-              : Math.min(t, md - 0.04)
-          if (Number.isFinite(target) && Math.abs(mu.currentTime - target) > 0.5) {
-            safeSetCurrentTime(mu, target)
-          }
-        }
-      }
-      if (sceneChanged) prevSceneIdxRef.current = si
-      const uiGap = now - lastPlayheadUiMs.current
-      if (sceneChanged || uiGap >= 140) {
-        lastPlayheadUiMs.current = now
-        setPlayhead(t)
-      }
-      raf = requestAnimationFrame(tick)
+      const next = Math.min(total, positionRef.current + (now - before) / 1000)
+      positionRef.current = next
+      setPlayhead(next)
+      before = now
+      if (next < total) frame = requestAnimationFrame(tick)
+      else setPlaying(false)
     }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [playing, total, project, musicSrc, musicMetaLoaded])
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [playing, total])
 
-  useEffect(() => {
-    const layer = layerRef.current
-    const tr = trRef.current
-    if (!layer || !tr) return
-    const node = selectedId ? layer.findOne((n) => n.name() === selectedId) : null
-    tr.nodes(node ? [node] : [])
-    layer.batchDraw()
-  }, [selectedId, project, playhead, visibleLayers])
+  function edit(change, group = null) {
+    revision.current += 1
+    const at = performance.now()
+    setHistory((current) => {
+      const next = typeof change === 'function' ? change(current.project) : change
+      if (next === current.project) return current
+      const merge = group && group === current.group && at - current.at < 400 && !current.future.length
+      return {
+        project: next,
+        past: merge ? current.past : [...current.past.slice(-29), current.project],
+        future: [], group, at,
+      }
+    })
+    setExportLink('')
+    setNotice('')
+  }
 
-  useEffect(() => {
-    if (!project?.id) return
+  function restore(direction) {
+    const previous = direction === 'undo'
+    const source = previous ? history.past : history.future
+    const target = source.at(-1)
+    if (!target) return
+    revision.current += 1
+    setHistory({
+      ...history, project: target, group: null,
+      past: previous ? source.slice(0, -1) : [...history.past, project],
+      future: previous ? [...history.future, project] : source.slice(0, -1),
+    })
     setPlaying(false)
-    setPlayhead(0)
+    const time = Math.min(positionRef.current, target.scenes.reduce((sum, scene) => sum + scene.duration_sec, 0))
+    positionRef.current = time
+    setPlayhead(time)
+    setSettings((current) => ({ ...current, format: resolveFormat(target) }))
     setExportLink('')
-  }, [project?.id])
+    setNotice('')
+  }
 
-  const generate = async () => {
-    setErr('')
-    setLoading(true)
-    setLoadingMode('generate')
+  function changeSettings(patch) {
+    revision.current += 1
+    setSettings((previous) => ({ ...previous, ...patch }))
+    if (project && patch.format && patch.format !== resolveFormat(project)) edit((current) => updateFormat(current, patch.format))
+  }
+
+  function seek(value) {
+    const time = clamp(value, 0, total)
+    positionRef.current = time
+    setPlayhead(time)
+  }
+
+  function select(scene) {
+    if (!scene) return
+    setPlaying(false)
+    seek(scene.start_sec + Math.min(0.05, scene.duration_sec / 2))
+  }
+
+  function playingChange(next) {
+    if (next && playhead >= total - 0.03) seek(0)
+    setPlaying(next)
+  }
+
+  function reset() {
+    revision.current += 1
+    setPlaying(false)
+    seek(0)
+    setHistory(emptyHistory())
+    setSettings(defaults)
+    setError('')
+    setNotice('')
     setExportLink('')
+    setQuality('auto')
+    setTab('clip')
+    rememberProject(null)
+  }
+
+  async function run(label, action) {
+    if (taskLock.current) return
+    taskLock.current = true
+    revision.current += 1
+    setTask(label)
+    setPlaying(false)
+    setError('')
+    setNotice('')
     try {
-      const res = await fetch(`${STUDIO_API}/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt,
-          tone,
-          voice_style: voiceStyle,
-          tts_provider: ttsProvider,
-          kitten_voice: kittenVoice,
-          kitten_model: kittenModel,
-          stock_provider: stock,
-          target_duration_sec: Number(targetDurationSec) || undefined,
-        }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || res.statusText)
-      setProject(data.project)
-      setSelectedId(data.project?.textLayers?.[0]?.id || null)
-      setPlayhead(0)
-    } catch (e) {
-      setErr(String(e.message || e))
+      await action()
+    } catch (exception) {
+      setError(exception.message)
     } finally {
-      setLoading(false)
-      setLoadingMode('idle')
+      taskLock.current = false
+      setTask('')
     }
   }
 
-  const persist = async () => {
-    if (!project) return
-    setErr('')
-    try {
-      const res = await fetch(`${STUDIO_API}/project/${project.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(project),
-      })
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.detail || 'Save failed')
+  function openProject(fresh) {
+    setPlaying(false)
+    seek(0)
+    setHistory(emptyHistory(fresh))
+    setExportLink('')
+    setSettings((previous) => ({
+      ...previous, format: resolveFormat(fresh),
+      video_mode: fresh.meta?.video_mode === 'whiteboard' ? 'whiteboard' : 'stock',
+    }))
+    setTab('clip')
+    rememberProject(fresh.id)
+  }
+
+  function build(example = false) {
+    if (!example && settings.prompt.trim().length < 3) return
+    run(example ? 'Loading sample' : 'Generating reel', async () => {
+      const { voice, duration, voice_style, opening_pause_sec, ...payload } = settings
+      setGenerationMode(payload.video_mode)
+      const kokoro = voice.startsWith('kokoro:')
+      const automatic = ['auto', 'none'].includes(voice)
+      const result = example
+        ? await request(`/example?${new URLSearchParams({ video_mode: payload.video_mode, format: payload.format })}`, { method: 'POST' })
+        : await request('/generate', json({
+          ...payload, input_mode: 'idea', narration: voice !== 'none', tts_provider: kokoro ? 'kokoro' : automatic ? 'auto' : 'edge',
+          ...(voice_style === 'auto' ? {} : { voice_style }),
+          ...(opening_pause_sec === 'auto' ? {} : { opening_pause_sec: Number(opening_pause_sec) }),
+          edge_voice: kokoro || automatic ? 'ava' : voice,
+          kokoro_voice: kokoro ? voice.slice(7) : null,
+          target_duration_sec: duration ? Number(duration) : null,
+        }))
+      openProject(result.project)
+      if (example) setSettings((current) => ({ ...current, prompt: result.project.meta?.prompt || '' }))
+    })
+  }
+
+  function patchScene(id, change, group = null) {
+    edit((current) => ({ ...current, scenes: current.scenes.map((scene) =>
+      scene.id === id ? { ...scene, ...(typeof change === 'function' ? change(scene) : change) } : scene) }), group)
+  }
+
+  function applyTimeline(next, sceneId, localOffset = 0, group = null) {
+    const target = next.scenes.find((scene) => scene.id === sceneId)
+    setPlaying(false)
+    edit(next, group)
+    if (target) {
+      const time = target.start_sec + Math.min(localOffset, Math.max(0, target.duration_sec - 0.02))
+      positionRef.current = time
+      setPlayhead(time)
+    }
+  }
+
+  function adjustScenes(scenes, sceneId, localOffset = 0, group = null) {
+    applyTimeline(updateTimeline(project, scenes), sceneId, localOffset, group)
+  }
+
+  function adjustDuration(duration) {
+    adjustScenes(project.scenes.map((scene) => scene.id === activeScene.id ? { ...scene, duration_sec: duration } : scene),
+      activeScene.id, Math.max(0, playhead - activeScene.start_sec), `duration:${activeScene.id}`)
+  }
+
+  function moveScene(sourceId, targetId, after) {
+    if (sourceId === targetId) return
+    const source = project.scenes.find((scene) => scene.id === sourceId)
+    const scenes = project.scenes.filter((scene) => scene.id !== sourceId)
+    const target = scenes.findIndex((scene) => scene.id === targetId)
+    if (!source || target < 0) return
+    scenes.splice(target + Number(after), 0, source)
+    if (scenes.some((scene, index) => scene !== project.scenes[index])) adjustScenes(scenes, sourceId, 0.05)
+  }
+
+  function move(offset) {
+    const scenes = [...project.scenes]
+    const index = scenes.indexOf(activeScene)
+    const other = index + offset
+    if (other < 0 || other >= scenes.length) return
+    ;[scenes[index], scenes[other]] = [scenes[other], scenes[index]]
+    adjustScenes(scenes, activeScene.id, 0.05)
+  }
+
+  function remove() {
+    const index = project.scenes.indexOf(activeScene)
+    const scenes = project.scenes.filter((scene) => scene.id !== activeScene.id)
+    if (scenes.length) adjustScenes(scenes, scenes[Math.min(index, scenes.length - 1)].id, 0.05)
+  }
+
+  const cutTime = activeScene ? frameTime(playhead - activeScene.start_sec, project.fps) : 0
+  const canCut = activeScene && cutTime >= MIN_CLIP && cutTime <= activeScene.duration_sec - MIN_CLIP
+
+  function cut(mark) {
+    if (!canCut) return
+    if (mark === 'split') {
+      const id = crypto.randomUUID()
+      applyTimeline(splitScene(project, activeScene, cutTime, id), id)
+    } else {
+      const from = mark === 'in' ? cutTime : 0
+      const to = mark === 'out' ? cutTime : activeScene.duration_sec
+      applyTimeline(trimScene(project, activeScene, from, to), activeScene.id, mark === 'out' ? to : 0)
+    }
+  }
+
+  function duplicate() {
+    if (!activeScene) return
+    const id = crypto.randomUUID()
+    applyTimeline(duplicateScene(project, activeScene, id), id)
+  }
+
+  function addClip(file) {
+    run('Preparing clip', async () => {
+      const owner = project || (await request('/project', json({ format: settings.format }))).project
+      const form = new FormData()
+      form.append('file', file)
+      const result = await request(`/project/${owner.id}/video`, { method: 'POST', body: form })
+      const name = file.name.replace(/\.[^.]*$/, '').trim().slice(0, 100) || 'Uploaded clip'
+      const id = crypto.randomUUID()
+      const next = insertClip(owner, result.footage, name, id, activeScene?.id)
+      if (project) {
+        edit((current) => insertClip(current, result.footage, name, id, activeScene?.id))
+        const position = next.scenes.find((scene) => scene.id === id).start_sec
+        positionRef.current = position
+        setPlayhead(position)
+      } else {
+        await request(`/project/${owner.id}`, json(next, 'PUT'))
+        openProject(next)
       }
-    } catch (e) {
-      setErr(String(e.message || e))
-    }
-  }
-
-  const exportVideo = async () => {
-    if (!project) return
-    setErr('')
-    setLoading(true)
-    setLoadingMode('export')
-    setExportLink('')
-    try {
-      await persist()
-      const res = await fetch(`${STUDIO_API}/export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Export failed')
-      setJobProgress(100)
-      setExportLink(`${API}${data.download_url}`)
-    } catch (e) {
-      setErr(String(e.message || e))
-    } finally {
-      setLoading(false)
-      setLoadingMode('idle')
-    }
-  }
-
-  const updateLayer = useCallback((id, patch) => {
-    setProject((p) => {
-      if (!p) return p
-      const textLayers = p.textLayers.map((L) => (L.id === id ? { ...L, ...patch } : L))
-      return { ...p, textLayers }
-    })
-  }, [])
-
-  const updateAudio = useCallback((patch) => {
-    setProject((p) => {
-      if (!p) return p
-      const { voiceVolume, musicVolume, ...rest } = patch
-      const next = { ...(p.audio || {}), ...rest }
-      if (voiceVolume !== undefined) next.voiceVolume = clampUnitVolume(voiceVolume)
-      if (musicVolume !== undefined) next.musicVolume = clampUnitVolume(musicVolume)
-      return { ...p, audio: next }
-    })
-  }, [])
-
-  const sceneVoiceFloorSec = useCallback((sc) => {
-    const tts = Number(sc?.tts_duration_sec)
-    if (Number.isFinite(tts) && tts > 0.05) return Math.max(0.45, tts + 0.12)
-    return 0.45
-  }, [])
-
-  const setSceneDuration = (idx, val) => {
-    setProject((p) => {
-      if (!p) return p
-      const scenes = [...p.scenes]
-      const floor = sceneVoiceFloorSec(scenes[idx])
-      const next = Math.max(floor, Number(val) || floor)
-      scenes[idx] = { ...scenes[idx], duration_sec: next }
-      return syncTimelineFromScenes({ ...p, scenes })
+      setNotice('Clip added to the timeline.')
     })
   }
 
-  const onMusicFile = async (e) => {
-    const f = e.target.files?.[0]
-    e.target.value = ''
-    if (!f || !project) return
-    setErr('')
-    setLoading(true)
-    setLoadingMode('upload')
-    try {
-      const fd = new FormData()
-      fd.append('file', f)
-      const res = await fetch(`${STUDIO_API}/project/${project.id}/music`, {
-        method: 'POST',
-        body: fd,
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Upload failed')
-      setProject(data.project)
-    } catch (errUpload) {
-      setErr(String(errUpload.message || errUpload))
-    } finally {
-      setLoading(false)
-      setLoadingMode('idle')
-    }
+  function toggleCaptions() {
+    edit((current) => ({ ...current, captions_enabled: current.captions_enabled === false }))
   }
 
-  const onDragEnd = (id, e) => {
-    const n = e.target
-    updateLayer(id, {
-      x: n.x() / S,
-      y: n.y() / S,
+  function upload(file, type) {
+    run(type === 'music' ? 'Uploading music' : 'Preparing clip', async () => {
+      const form = new FormData()
+      form.append('file', file)
+      const result = await request(`/project/${project.id}/${type}`, { method: 'POST', body: form })
+      if (type === 'music') {
+        edit((current) => ({ ...current, audio: { ...current.audio, music_file: result.project.audio.music_file } }))
+      } else {
+        patchScene(activeScene.id, result.footage)
+      }
+      setNotice(type === 'music' ? 'Music added.' : 'Clip added to the scene.')
     })
   }
 
-  const onTransformEnd = (id, e) => {
-    const n = e.target
-    setProject((p) => {
-      if (!p) return p
-      const prev = p.textLayers.find((l) => l.id === id)
-      const baseFs = prev?.fontSize || 40
-      const nextFs = Math.max(18, Math.round(baseFs * n.scaleY()))
-      const nextW = Math.max(120, ((prev?.width || 800) * n.scaleX()) / S)
-      const textLayers = p.textLayers.map((L) =>
-        L.id === id
-          ? {
-              ...L,
-              x: n.x() / S,
-              y: n.y() / S,
-              rotation: n.rotation(),
-              width: nextW,
-              fontSize: nextFs,
-            }
-          : L,
-      )
-      n.scaleX(1)
-      n.scaleY(1)
-      return { ...p, textLayers }
+  function replaceFootage(query) {
+    run('Searching stock footage', async () => {
+      const result = await request(`/project/${project.id}/footage`, json({
+        query, provider: settings.stock_provider, exclude_file: activeScene.video_file,
+      }))
+      patchScene(activeScene.id, result.footage)
+      setNotice('Footage replaced.')
     })
   }
 
-  const selected = project?.textLayers?.find((x) => x.id === selectedId)
-  const busyLabel =
-    loadingMode === 'generate'
-      ? 'Generating your reel…'
-      : loadingMode === 'export'
-        ? 'Rendering MP4…'
-        : loadingMode === 'upload'
-          ? 'Uploading custom music…'
-          : 'Working…'
+  function save() {
+    run('Saving project', async () => {
+      const savedRevision = revision.current
+      await request(`/project/${project.id}`, json(project, 'PUT'))
+      setNotice(savedRevision === revision.current ? 'Project saved.' : 'Project saved. New edits are pending.')
+    })
+  }
 
-  const busyDetail =
-    loadingMode === 'export'
-      ? 'Encoding 1080×1920 on the server (often 1–5 min). The bar below keeps moving — keep this tab open.'
-      : JOB_STEPS[jobPhase]
+  function render() {
+    run('Rendering MP4', async () => {
+      const renderedRevision = revision.current
+      const result = await request('/export', json({ project, quality: quality === 'auto' ? 'full' : quality }))
+      if (renderedRevision !== revision.current) {
+        setNotice('Edits were made during export. Export again to include them.')
+        return
+      }
+      setExportLink(`${API}${result.download_url}?download=true`)
+      setNotice('Your MP4 is ready.')
+    })
+  }
 
-  const voiceVolUi = project ? clampUnitVolume(project.audio?.voiceVolume ?? 1) : 1
-  const musicVolUi = project ? clampUnitVolume(project.audio?.musicVolume ?? 0.18) : 0.18
-  const playheadPct = total > 0.001 ? Math.min(100, Math.max(0, (playhead / total) * 100)) : 0
-
+  const sceneIndex = project?.scenes.indexOf(activeScene) ?? -1
   return (
-    <div className="studio-root">
-      <header className="studio-header">
-        <div className="brand-block">
-          <img className="brand-mark" src="/favicon.svg" width={40} height={40} alt="" />
-          <div>
-            <h1>QuoteReels Studio</h1>
-            <span>AI script → stock footage → voice → 9:16 timeline → MP4</span>
+    <div className="app">
+      <header className="global-header">
+        <div className="header-inner">
+          <div className="brand"><span className="brand-icon"><Clapperboard size={20} strokeWidth={2.5} /></span><span>QuoteReels<span className="brand-period">.</span></span></div>
+          <div className="header-actions">
+            {project && <button className="button quiet-button" type="button" disabled={!!task} onClick={save} aria-label="Save project"><Save size={16} /> <span>Save</span></button>}
+            <button className="button secondary new-project" type="button" disabled={!!task} onClick={reset} aria-label="New project" title="New project">
+              <Plus size={17} /> <span>New project</span>
+            </button>
           </div>
         </div>
-        <a className="secondary" href={`${API}/docs`} style={{ textDecoration: 'none' }}>
-          API docs
-        </a>
       </header>
-
-      <div className="studio-main">
-      <div className="grid">
-        <aside className="panel">
-          <h2>1 · Generate</h2>
-          <label htmlFor="p">Prompt</label>
-          <textarea id="p" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-          <div className="row2">
-            <div>
-              <label>Tone</label>
-              <select value={tone} onChange={(e) => setTone(e.target.value)}>
-                <option value="motivational">Motivational</option>
-                <option value="storytelling">Storytelling</option>
-                <option value="educational">Educational</option>
-                <option value="viral">Viral</option>
-              </select>
-            </div>
-            <div>
-              <label>Delivery style</label>
-              <select value={voiceStyle} onChange={(e) => setVoiceStyle(e.target.value)}>
-                <option value="calm">Calm</option>
-                <option value="energetic">Energetic</option>
-                <option value="dramatic">Dramatic</option>
-              </select>
-            </div>
+      <main className="workspace">
+        <div className="workspace-heading">
+          <div>
+            <h1>Reel Studio<span>.</span></h1>
+            <p>Create a reel with stock footage or animated drawings.</p>
           </div>
-          <label htmlFor="tts">Speech provider</label>
-          <select
-            id="tts"
-            value={ttsProvider}
-            onChange={(e) => setTtsProvider(e.target.value)}
-            aria-describedby="tts-hint"
-          >
-            <option value="kitten">Local (Kitten) — primary, Edge if it fails</option>
-            <option value="edge">Microsoft Edge (online only)</option>
-          </select>
-          <p id="tts-hint" className="hint">
-            {kittenAvailable === false
-              ? 'This server does not have KittenTTS installed; choosing Local still falls back to Edge.'
-              : kittenAvailable === true
-                ? 'Local KittenTTS runs on CPU via ONNX at 24 kHz. Pick the checkpoint below; first run may download weights from Hugging Face.'
-                : 'Checking server for KittenTTS…'}
-          </p>
-
-          {ttsProvider === 'kitten' ? (
-            <>
-              <label htmlFor="km">Kitten model (CPU)</label>
-              <select
-                id="km"
-                value={kittenModel}
-                onChange={(e) => setKittenModel(e.target.value)}
-                aria-describedby="km-hint"
-              >
-                {kittenModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-              <p id="km-hint" className="hint">
-                Smaller checkpoints are faster to download and run; int8 is smallest but may be less
-                stable per upstream notes.
-              </p>
-              <label htmlFor="kv">Kitten speaker</label>
-              <select
-                id="kv"
-                value={kittenVoice}
-                onChange={(e) => setKittenVoice(e.target.value)}
-                aria-describedby="kv-hint"
-              >
-                {kittenVoices.map((v) => (
-                  <option key={v} value={v}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-              <p id="kv-hint" className="hint">
-                Built-in voices for Kitten v0.8 (ignored if you switch to Microsoft Edge). Delivery
-                style still tweaks pacing when using Kitten.
-              </p>
-            </>
-          ) : null}
-
-          <label>Stock provider</label>
-          <select value={stock} onChange={(e) => setStock(e.target.value)}>
-            <option value="pexels">Pexels</option>
-            <option value="pixabay">Pixabay</option>
-            <option value="coverr">Coverr</option>
-          </select>
-          <label htmlFor="dur">Target duration (seconds)</label>
-          <input
-            id="dur"
-            type="number"
-            min={8}
-            max={120}
-            step={1}
-            value={targetDurationSec}
-            onChange={(e) => setTargetDurationSec(Number(e.target.value))}
-          />
-          <p className="hint">
-            The model plans scenes to this length; the editor can fine-tune each scene below. Stock
-            clips are trimmed to each scene duration on export.
-          </p>
-
-          {loading ? (
-            <div className="job-card" aria-live="polite">
-              <div className="job-card-title">{busyLabel}</div>
-              {loadingMode === 'upload' ? (
-                <div className="job-step">Uploading bytes to your project folder…</div>
-              ) : loadingMode === 'export' ? (
-                <div className="job-step">{busyDetail}</div>
-              ) : (
-                <div className="job-step">{JOB_STEPS[jobPhase]}</div>
-              )}
-              <div
-                className="progress-track"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(jobProgress)}
-              >
-                <div className="progress-fill" style={{ width: `${Math.round(jobProgress)}%` }} />
+          <div className="workspace-actions">
+            <button className="button secondary sample-button" disabled={!!task} onClick={() => build(true)}>
+              {task === 'Loading sample' ? <LoaderCircle className="spinner" size={16} /> : <Sparkles size={16} />}
+              Try sample
+            </button>
+            {exportLink
+              ? <a className="button export-button" href={exportLink}><ArrowDownToLine size={17} /> Download MP4</a>
+              : <button className="button export-button" disabled={!activeScene || !!task} onClick={render}>
+                {task === 'Rendering MP4' ? <LoaderCircle className="spinner" size={16} /> : <ArrowDownToLine size={17} />}
+                Export MP4
+              </button>}
+          </div>
+        </div>
+        {(error || (!generating && (task || notice || project?.meta?.warning || missingVisuals > 0 || missingVoice > 0))) && (
+          <div className={`status-strip ${error ? 'error' : ''}`}>
+            {error ? <p role="alert"><CircleAlert size={16} /> {error}</p> : (
+              <div role="status">
+                {task ? <p><LoaderCircle className="spinner" size={15} /> {task}…</p> : notice && <p>{notice}</p>}
+                {!task && project?.meta?.warning && <p>{project.meta.warning}</p>}
+                {!task && missingVisuals > 0 && <p>{missingVisuals === 1 ? 'One scene needs visuals.' : `${missingVisuals} scenes need visuals.`} Find replacement footage or upload a clip in Adjustments.</p>}
+                {!task && missingVoice > 0 && <p>Narration is unavailable for {missingVoice === 1 ? 'one scene' : `${missingVoice} scenes`}. Those scenes still have captions.</p>}
               </div>
-              <div className="job-meta">
-                {loadingMode === 'upload'
-                  ? 'Almost there…'
-                  : loadingMode === 'export'
-                    ? `${Math.round(jobProgress)}% · server encode (1–6+ min for long reels)`
-                    : `${Math.round(jobProgress)}% · this can take a minute`}
-              </div>
-            </div>
-          ) : null}
-
-          <button type="button" className="primary" disabled={loading} onClick={generate}>
-            Generate reel project
-          </button>
-          {err ? <div className="error">{err}</div> : null}
-
-          {project ? (
-            <>
-              <h2 style={{ marginTop: '1rem' }}>Text layers</h2>
-              <ul className="layers-list">
-                {project.textLayers.map((L) => (
-                  <li
-                    key={L.id}
-                    className={L.id === selectedId ? 'selected' : ''}
-                    onClick={() => setSelectedId(L.id)}
-                  >
-                    {L.text?.slice(0, 42) || L.id}
-                  </li>
-                ))}
-              </ul>
-              {selectedId && selected ? (
-                <div className="style-panel">
-                  <label>Edit text</label>
-                  <textarea
-                    value={selected.text || ''}
-                    onChange={(e) => updateLayer(selectedId, { text: e.target.value })}
-                    rows={3}
-                  />
-                  <div className="row2">
-                    <div>
-                      <label>Font size</label>
-                      <input
-                        type="number"
-                        min={18}
-                        max={120}
-                        value={selected.fontSize || 40}
-                        onChange={(e) =>
-                          updateLayer(selectedId, { fontSize: Number(e.target.value) })
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label>Font</label>
-                      <select
-                        value={selected.fontFamily || 'system-ui'}
-                        onChange={(e) => updateLayer(selectedId, { fontFamily: e.target.value })}
-                      >
-                        <option value="system-ui">System UI</option>
-                        <option value="Inter">Inter</option>
-                        <option value="Georgia">Georgia</option>
-                        <option value="Courier New">Courier</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="row2">
-                    <div>
-                      <label>Fill</label>
-                      <input
-                        type="color"
-                        value={selected.fill?.startsWith('#') ? selected.fill : '#ffffff'}
-                        onChange={(e) => updateLayer(selectedId, { fill: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label>Stroke</label>
-                      <input
-                        type="color"
-                        value={selected.stroke?.startsWith('#') ? selected.stroke : '#000000'}
-                        onChange={(e) => updateLayer(selectedId, { stroke: e.target.value })}
-                      />
-                    </div>
-                  </div>
-                  <label>Stroke width (0 = off)</label>
-                  <input
-                    type="range"
-                    min={0}
-                    max={12}
-                    value={selected.strokeWidth ?? 2}
-                    onChange={(e) => updateLayer(selectedId, { strokeWidth: Number(e.target.value) })}
-                  />
-                  <label>Shadow blur</label>
-                  <input
-                    type="range"
-                    min={0}
-                    max={40}
-                    value={selected.shadowBlur ?? 8}
-                    onChange={(e) => updateLayer(selectedId, { shadowBlur: Number(e.target.value) })}
-                  />
-                  <label>Text animation (preview + export)</label>
-                  <select
-                    value={selected.animation || 'fade'}
-                    onChange={(e) => updateLayer(selectedId, { animation: e.target.value })}
-                  >
-                    <option value="none">None</option>
-                    <option value="fade">Fade</option>
-                    <option value="slide">Slide up</option>
-                    <option value="pop">Pop</option>
-                  </select>
-                  <div className="row2">
-                    <div>
-                      <label>On-screen start (s)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        step={0.1}
-                        value={(selected.start ?? 0).toFixed(2)}
-                        onChange={(e) => updateLayer(selectedId, { start: Number(e.target.value) })}
-                      />
-                    </div>
-                    <div>
-                      <label>On-screen end (s)</label>
-                      <input
-                        type="number"
-                        min={0.1}
-                        step={0.1}
-                        value={(selected.end ?? 1).toFixed(2)}
-                        onChange={(e) => updateLayer(selectedId, { end: Number(e.target.value) })}
-                      />
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-
-              <h2 style={{ marginTop: '1rem' }}>Audio mix</h2>
-              <label>Voice volume (preview)</label>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={clampUnitVolume(project.audio?.voiceVolume ?? 1)}
-                onChange={(e) => updateAudio({ voiceVolume: Number(e.target.value) })}
-              />
-              <label>Music volume (preview)</label>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={clampUnitVolume(project.audio?.musicVolume ?? 0.18)}
-                onChange={(e) => updateAudio({ musicVolume: Number(e.target.value) })}
-              />
-              <label>Custom music (MP3 / WAV / M4A)</label>
-              <input type="file" accept="audio/*,.m4a,.aac" onChange={onMusicFile} />
-              {project.audio?.music_file ? (
-                <p className="hint">Using file: {project.audio.music_file}</p>
-              ) : (
-                <p className="hint">Optional bed under the voiceover in the exported MP4.</p>
-              )}
-            </>
-          ) : null}
-        </aside>
-
-        <section className="panel editor-wrap">
-          <h2>2 · Editor</h2>
-          {!project ? (
-            <p className="muted-p">
-              Generate a project to preview 9:16 with stock video, synced voiceover, and subtitles
-              (same text as the narration). Stock stays muted in the preview; voice and music use the
-              sliders. If autoplay is blocked, press Play once.
-            </p>
-          ) : (
-            <>
-              <p className="hint" style={{ marginTop: 0 }}>
-                Speech for this project:{' '}
-                {(project.tts_provider ?? 'kitten') === 'edge'
-                  ? 'Microsoft Edge (online only).'
-                  : `Local (Kitten) first; Edge only if Kitten failed. Model: ${projectKittenModelLabel ?? '—'}. Speaker: ${project.kitten_voice ?? 'Jasper'}.`}
-              </p>
-              <div className="editor-stack">
-              <div className={`canvas-shell ${loading && loadingMode !== 'upload' ? 'busy' : ''}`}>
-                <video ref={videoRef} playsInline muted loop={false} preload="auto" />
-                <div className="canvas-vignette" aria-hidden />
-                <Stage
-                  ref={stageRef}
-                  width={CANVAS_W}
-                  height={CANVAS_H}
-                  onMouseDown={(e) => {
-                    if (e.target === e.target.getStage()) setSelectedId(null)
-                  }}
-                >
-                  <Layer ref={layerRef}>
-                    {visibleLayers.map((L) => {
-                      const motion = previewTextMotion(L, playhead)
-                      const fs = (L.fontSize || 40) * S * (motion.scale || 1)
-                      return (
-                        <Group
-                          key={L.id}
-                          name={L.id}
-                          x={(L.x || 0) * S}
-                          y={(L.y || 0) * S + (motion.yOff || 0)}
-                          rotation={L.rotation || 0}
-                          opacity={motion.opacity}
-                          draggable
-                          onDragEnd={(e) => onDragEnd(L.id, e)}
-                          onTransformEnd={(e) => onTransformEnd(L.id, e)}
-                          onClick={() => setSelectedId(L.id)}
-                          onTap={() => setSelectedId(L.id)}
-                        >
-                          <Text
-                            text={L.text || ''}
-                            width={(L.width || 800) * S}
-                            wrap="word"
-                            fontSize={fs}
-                            fontFamily={L.fontFamily || 'Inter, system-ui, sans-serif'}
-                            fill={L.fill || '#ffffff'}
-                            stroke={L.strokeWidth ? L.stroke || '#000000' : undefined}
-                            strokeWidth={L.strokeWidth ? Math.max(1, L.strokeWidth * S) : 0}
-                            shadowBlur={L.shadowBlur ? L.shadowBlur * S * 0.45 : 0}
-                            shadowColor={L.shadowColor || 'rgba(0,0,0,0.55)'}
-                            fontStyle="700"
-                          />
-                        </Group>
-                      )
-                    })}
-                    <Transformer
-                      ref={trRef}
-                      rotateEnabled
-                      enabledAnchors={[
-                        'top-left',
-                        'top-right',
-                        'bottom-left',
-                        'bottom-right',
-                        'middle-left',
-                        'middle-right',
-                      ]}
-                      boundBoxFunc={(oldBox, newBox) =>
-                        newBox.width < 40 || newBox.height < 20 ? oldBox : newBox
-                      }
-                    />
-                  </Layer>
-                </Stage>
-                {loading && loadingMode !== 'upload' ? (
-                  <div className="canvas-overlay">
-                    <div className="spinner" />
-                    <div>{busyLabel}</div>
-                    <div className="overlay-sub">{busyDetail}</div>
-                    <div className="progress-track slim">
-                      <div className="progress-fill" style={{ width: `${Math.round(jobProgress)}%` }} />
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-
-              <audio
-                ref={voiceRef}
-                preload="auto"
-                playsInline
-                onLoadedData={() => {
-                  const vo = voiceRef.current
-                  if (vo) safeSetCurrentTime(vo, localTRef.current)
-                }}
-              />
-              <audio
-                ref={musicRef}
-                preload="auto"
-                playsInline
-                loop={!!musicSrc}
-                onLoadedMetadata={() => setMusicMetaLoaded(true)}
-              />
-
-              <div className="timeline-panel canva-timeline" aria-label="Timeline">
-                <div className="timeline-transport">
-                  <button type="button" className="secondary" onClick={() => setPlaying((p) => !p)}>
-                    {playing ? 'Pause' : 'Play'}
-                  </button>
-                  <button type="button" className="secondary" onClick={() => setPlayhead(0)}>
-                    Rewind
-                  </button>
-                  <button
-                    type="button"
-                    className={`secondary ${audioMuted ? 'warn' : ''}`}
-                    onClick={() => setAudioMuted((m) => !m)}
-                  >
-                    {audioMuted ? 'Unmute' : 'Mute'}
-                  </button>
-                  <div className="timeline-time">
-                    <span className="mono">{playhead.toFixed(2)}s</span>
-                    <span className="sep">/</span>
-                    <span className="mono dim">{total.toFixed(2)}s</span>
-                    <span className="scene-badge">Scene {sceneIndex + 1}</span>
-                  </div>
-                  <div className="timeline-vol-inline" title="Preview volumes (0–1)">
-                    <label className="inline-vol">
-                      <span>Voice</span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.02}
-                        value={voiceVolUi}
-                        onChange={(e) => updateAudio({ voiceVolume: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label className="inline-vol">
-                      <span>Music</span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.02}
-                        value={musicVolUi}
-                        onChange={(e) => updateAudio({ musicVolume: Number(e.target.value) })}
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="timeline-scrub-wrap">
-                  <input
-                    className="timeline-scrub"
-                    type="range"
-                    min={0}
-                    max={Math.max(0.01, total)}
-                    step={0.02}
-                    value={Math.min(Math.max(0, playhead), Math.max(0.01, total))}
-                    onChange={(e) => {
-                      setPlaying(false)
-                      const v = Number(e.target.value)
-                      setPlayhead(Number.isFinite(v) ? v : 0)
-                    }}
-                  />
-                </div>
-
-                <div className="timeline-ruler">
-                  <div className="ruler-track-bg" />
-                  <div className="ruler-ticks">
-                    {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-                      <span key={f} className="ruler-tick" style={{ left: `${f * 100}%` }} />
-                    ))}
-                  </div>
-                  <div className="ruler-labels">
-                    {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-                      <span key={f} className="ruler-label" style={{ left: `${f * 100}%` }}>
-                        {((total || 0) * f).toFixed(1)}s
-                      </span>
-                    ))}
-                  </div>
-                  <div className="playhead-pin" style={{ left: `${playheadPct}%` }} title="Playhead" />
-                </div>
-
-                <div className="timeline-head dock-head">
-                  <span>Pages</span>
-                  <span className="muted-inline">Click a clip to jump · drag scrubber</span>
-                </div>
-                <div className="timeline-track dock-track canva-clips">
-                  {project.scenes.map((s, i) => {
-                    const w = ((Number(s.duration_sec) || 1) / (total || 1)) * 100
-                    return (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className={i === sceneIndex ? 'timeline-seg active' : 'timeline-seg'}
-                        style={{ width: `${w}%` }}
-                        title={
-                          (s.voiceover || '').slice(0, 120) ||
-                          s.visual_keywords ||
-                          s.id
-                        }
-                        onClick={() => {
-                          let t = 0
-                          for (let j = 0; j < i; j++) t += Number(project.scenes[j].duration_sec) || 0
-                          setPlayhead(t)
-                        }}
-                      >
-                        <span className="seg-label">{s.phase || `Scene ${i + 1}`}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-                <div className="scene-durations dock-durations">
-                  {project.scenes.map((s, i) => {
-                    const vMin = sceneVoiceFloorSec(s)
-                    return (
-                      <label key={s.id} className="scene-dur">
-                        <span>{s.phase || `Scene ${i + 1}`}</span>
-                        <input
-                          type="number"
-                          min={vMin}
-                          max={90}
-                          step={0.1}
-                          value={Number(s.duration_sec).toFixed(2)}
-                          onChange={(e) => setSceneDuration(i, e.target.value)}
-                        />
-                        <span className="muted-inline">sec</span>
-                        {vMin > 0.46 ? (
-                          <span className="muted-inline" title="Cannot go below recorded TTS length">
-                            {' '}
-                            (min {vMin.toFixed(2)})
-                          </span>
-                        ) : null}
-                      </label>
-                    )
-                  })}
-                </div>
-                <p className="hint timeline-dur-hint">
-                  Stock video loops or trims to each scene; voice uses the full narration clip. Do
-                  not shorten a scene below the minimum or the voice would be cut in export.
-                </p>
-              </div>
-              </div>
-
-              <div className="toolbar editor-toolbar">
-                {mediaPrefetchPending ? (
-                  <span
-                    className="cache-hint"
-                    title="Downloading clips into this tab so scrubbing and replays stay fast"
-                  >
-                    Caching media…
-                  </span>
-                ) : collectStudioMediaFiles(project).length > 0 ? (
-                  <span
-                    className="cache-hint ok"
-                    title="Stock, voice, and music play from in-memory blob URLs in this browser"
-                  >
-                    Local cache ready
-                  </span>
-                ) : null}
-                <button type="button" className="secondary" onClick={persist}>
-                  Save project
-                </button>
-                <button type="button" className="secondary" onClick={exportVideo}>
-                  Export MP4
-                </button>
-                {exportLink ? (
-                  <a href={exportLink} className="secondary" download style={{ marginLeft: 'auto' }}>
-                    Download render
-                  </a>
-                ) : null}
-              </div>
-            </>
-          )}
-        </section>
-      </div>
-      </div>
-
-      <footer className="site-footer">
-        <span>QuoteReels</span>
-        <span className="dot">·</span>
-        <a href="https://twitter.com/sudipnext" target="_blank" rel="noreferrer">
-          Created by @sudipnext
-        </a>
-      </footer>
+            )}
+            {error && <button className="text-button" onClick={() => setError('')}>Dismiss</button>}
+          </div>
+        )}
+        <div className="editor-grid">
+          <Composer settings={settings} change={changeSettings} generate={() => build()} task={task} health={health}
+            quality={quality} changeQuality={(next) => { setQuality(next); setExportLink('') }} />
+          <div className="preview-pane">
+            <Preview project={project} scene={activeScene} videoMode={settings.video_mode} ratio={ratio} total={total} playhead={playhead} playing={playing}
+              setPlaying={playingChange} seek={seek} onSample={() => build(true)}
+              onPrevious={() => select(project.scenes[Math.max(0, sceneIndex - 1)])}
+              onNext={() => select(project.scenes[Math.min(sceneIndex + 1, project.scenes.length - 1)])}
+              onCaptions={toggleCaptions}
+              onPan={(position) => patchScene(activeScene.id, (scene) => ({ framing: { ...scene.framing, ...position } }), `frame:${activeScene.id}`)}
+              busy={!!task} />
+            {generating && <GenerationProgress sample={task === 'Loading sample'} videoMode={generationMode} />}
+          </div>
+          <Inspector project={project} scene={activeScene} tab={activeTab} setTab={setTab} playhead={playhead} seek={seek}
+            setProject={edit} updateScene={(change) => patchScene(activeScene.id, change)} adjustDuration={adjustDuration}
+            move={move} remove={remove} footage={replaceFootage} upload={(file) => upload(file, 'video')}
+            uploadMusic={(file) => upload(file, 'music')} toggle={toggleCaptions} task={task} />
+          <Timeline project={project} activeId={activeScene?.id} playhead={playhead} total={total}
+            seek={(time) => { setPlaying(false); seek(time) }} select={select} busy={!!task} addClip={addClip}
+            moveScene={moveScene} cut={cut} canCut={Boolean(canCut)} duplicate={duplicate} remove={remove}
+            undo={() => restore('undo')} redo={() => restore('redo')}
+            canUndo={!!history.past.at(-1)} canRedo={!!history.future.at(-1)} />
+        </div>
+        <div className="workspace-footer">
+          <span><Captions size={14} /> {project?.title || 'Short-form video workspace'}</span>
+          {projectMode === 'stock' && <div className="provider-links">
+            <span>Stock sources</span>
+            <a href="https://www.pexels.com/" target="_blank" rel="noreferrer">Pexels <ArrowUpRight size={12} /></a>
+            <a href="https://pixabay.com/" target="_blank" rel="noreferrer">Pixabay <ArrowUpRight size={12} /></a>
+            <a href="https://coverr.co/" target="_blank" rel="noreferrer">Coverr <ArrowUpRight size={12} /></a>
+          </div>}
+        </div>
+      </main>
     </div>
   )
 }

@@ -1,165 +1,159 @@
-"""Build and persist studio projects (script → scenes → stock + TTS)."""
+"""Build and persist Studio reel projects."""
 
 from __future__ import annotations
 
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
-import time
-import uuid
 from pathlib import Path
-from typing import Any, Literal, Optional
-from urllib.parse import urlparse
+import shutil
+import tempfile
+from threading import Lock
+from time import monotonic
+import uuid
 
-
-from app.core.settings import Settings
-from app.domain.studio.schema import (
-    AudioMixModel,
-    SceneModel,
-    ScriptHookBodyCta,
-    StudioProjectModel,
-    TextLayerModel,
-)
+from app.core.config import Config
+from app.core.settings import REPO_ROOT, Settings
 from app.domain.studio.enums import KittenModelId, KittenVoice, TtsProvider, VoiceStyle
-from app.infrastructure.stock import CoverrAnalyzer, PexelsAnalyzer, PixabayAnalyzer
+from app.domain.studio.schema import (
+    AudioMixModel, SceneModel, ScriptHookBodyCta, StockProvider, StudioFormat, StudioProjectModel, VideoMode,
+)
+from app.infrastructure.ffmpeg.runner import run_ffmpeg
 from app.infrastructure.storage.local import StudioStorage
-from app.services.audio.tts_service import synthesize_scene_audio
+from app.infrastructure.tts.kokoro import DEFAULT_VOICE, installed_voices
+from app.services.audio.tts_service import EDGE_VOICES, Narration, synthesize_continuous_narration, synthesize_scene_audio
 from app.services.script.ai_service import generate_reel_script
-from app.services.studio.stock_assets import download_stock_into_project
+from app.services.script.local_script import script_from_text
+from app.services.studio.captions import scene_captions
+from app.services.studio.stock_assets import attach_stock
 
 logger = logging.getLogger(__name__)
-
-StockProvider = Literal["pexels", "pixabay", "coverr"]
-
-
-def _preview(text: str, max_len: int = 80) -> str:
-    t = (text or "").replace("\n", " ").strip()
-    if len(t) <= max_len:
-        return t or "(empty)"
-    return t[: max_len - 3] + "..."
-
-
-def _pick_stock_url(
-    keywords: str,
-    provider: StockProvider,
-    coverr: CoverrAnalyzer,
-    pexels: PexelsAnalyzer,
-    pixabay: PixabayAnalyzer,
-) -> tuple[Optional[str], Optional[str]]:
-    q = (keywords or "").strip()
-    if not q:
-        logger.info("Stock: skip (empty visual_keywords) provider=%s", provider)
-        return None, None
-    used = q
-    host = ""
-    try:
-        logger.info(
-            "Stock: resolve provider=%s query=%r",
-            provider,
-            _preview(q, 120),
-        )
-        t0 = time.perf_counter()
-        if provider == "pexels":
-            u = pexels.get_video_url_for_query(q)
-            if u and u.get("high_quality"):
-                host = urlparse(u["high_quality"]).netloc or "?"
-                logger.info(
-                    "Stock: pexels ok in %.2fs host=%s",
-                    time.perf_counter() - t0,
-                    host,
-                )
-                return u["high_quality"], used
-        elif provider == "pixabay":
-            u = pixabay.get_video_url_for_query(q)
-            if u and u.get("high_quality"):
-                host = urlparse(u["high_quality"]).netloc or "?"
-                logger.info(
-                    "Stock: pixabay ok in %.2fs host=%s",
-                    time.perf_counter() - t0,
-                    host,
-                )
-                return u["high_quality"], used
-        else:
-            u = coverr.get_video_url(q)
-            if u and u.get("high_quality"):
-                host = urlparse(u["high_quality"]).netloc or "?"
-                logger.info(
-                    "Stock: coverr ok in %.2fs host=%s",
-                    time.perf_counter() - t0,
-                    host,
-                )
-                return u["high_quality"], used
-        logger.info(
-            "Stock: no usable URL from %s after %.2fs (query=%r)",
-            provider,
-            time.perf_counter() - t0,
-            _preview(q, 120),
-        )
-    except Exception as e:
-        logger.warning("Stock fetch failed (%s): %s", provider, e)
-    return None, None
+STUDIO_FPS = 30
+FORMATS = {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)}
+EXAMPLE = (
+    "The trail looks different when you stop rushing. "
+    "Take a breath at the edge of the water. "
+    "The view was never the only reason to go."
+)
+_WHITEBOARD_STEPS = (
+    ("The two-minute rule", "clock, checklist", "If a task takes less than two minutes, do it now."),
+    ("Make it smaller", "book, notes", "For a bigger task, make the first step small. Open a page and write one line."),
+    ("Build momentum", "steps, growth chart", "Each small action makes the next one easier."),
+)
+WHITEBOARD_EXAMPLE = " ".join(text for _, _, text in _WHITEBOARD_STEPS)
 
 
-def _fit_scene_durations(scenes: list[SceneModel], target: float) -> list[SceneModel]:
-    """Adjust scene lengths toward ``target`` total without shrinking below TTS length (no voice clip)."""
-    if not scenes or target <= 0.5:
-        return scenes
-    pad = 0.15
-    floors: list[float] = []
-    for s in scenes:
-        tts = float(s.tts_duration_sec or 0.0)
-        if tts > 0.05:
-            floors.append(max(0.45, tts + pad))
-        else:
-            floors.append(max(0.45, float(s.duration_sec)))
-    min_sum = sum(floors)
-    if sum(float(s.duration_sec) for s in scenes) <= 0.01:
-        return scenes
-    n = len(scenes)
-    if target + 0.01 < min_sum:
-        new_durs = list(floors)
+def project_format(project: StudioProjectModel) -> str:
+    if project.width == project.height:
+        return "square"
+    return "vertical" if project.width < project.height else "landscape"
+
+
+def piper_model_path(settings: Settings) -> str | None:
+    if not settings.piper_model_path:
+        return None
+    path = Path(settings.piper_model_path)
+    return str(path if path.is_absolute() else REPO_ROOT / path)
+
+
+def _plan(
+    text: str, mode: str, tone: str, target: float | None, hint: str, video_mode: VideoMode,
+) -> tuple[dict, str]:
+    if mode == "idea" and Config.text_model_key():
+        try:
+            prompt = text if not hint else f"{text}\nPreferred visuals: {hint}"
+            raw = generate_reel_script(prompt, tone, target_duration_sec=target, video_mode=video_mode)
+            if raw["scenes"] and all(isinstance(sc, dict) and str(sc.get("voiceover") or "").strip() for sc in raw["scenes"]):
+                return raw, ""
+        except Exception as exc:
+            logger.warning("Idea writing failed: %s", type(exc).__name__)
+    if mode == "idea":
+        message = "Idea writing was unavailable, so this reel uses your text as the script."
     else:
-        extra = float(target) - min_sum
-        slack = [max(0.0, float(s.duration_sec) - f) for s, f in zip(scenes, floors, strict=True)]
-        slack_sum = sum(slack)
-        if slack_sum < 1e-6:
-            add = extra / n
-            new_durs = [f + add for f in floors]
-        else:
-            new_durs = [f + extra * (sl / slack_sum) for f, sl in zip(floors, slack, strict=True)]
-    new_durs = [max(floors[i], float(new_durs[i])) for i in range(n)]
-    diff = float(target) - sum(new_durs)
-    if abs(diff) > 1e-4:
-        new_durs[-1] = max(floors[-1], new_durs[-1] + diff)
-    t = 0.0
-    out: list[SceneModel] = []
-    for s, d in zip(scenes, new_durs, strict=True):
-        out.append(s.model_copy(update={"duration_sec": float(d), "start_sec": t}))
-        t += float(d)
-    return out
+        message = ""
+    return script_from_text(text, hint), message
 
 
-def _scene_dict_to_model(s: dict[str, Any], idx: int) -> SceneModel:
-    sid = str(s.get("id") or f"s{idx}")
-    phase = s.get("phase") or ""
-    if phase not in ("hook", "body", "cta", ""):
-        phase = ""
-    tr = s.get("transition") or "fade"
-    if tr not in ("cut", "fade", "zoom"):
-        tr = "fade"
+def _whiteboard_example_plan() -> dict:
+    return {
+        "title": "The two-minute rule",
+        "hook": _WHITEBOARD_STEPS[0][2],
+        "body": " ".join(step[2] for step in _WHITEBOARD_STEPS[1:]),
+        "scenes": [
+            {"overlay": heading, "visual_keywords": subjects, "voiceover": text, "duration_sec": len(text.split()) / 2.4}
+            for heading, subjects, text in _WHITEBOARD_STEPS
+        ],
+    }
+
+
+def _scene_model(raw: dict, index: int) -> SceneModel:
+    try:
+        duration = max(0.8, min(45, float(raw.get("duration_sec") or 4)))
+    except (TypeError, ValueError):
+        duration = 4
+    phase = raw.get("phase")
+    transition = raw.get("transition")
     return SceneModel(
-        id=sid,
-        phase=phase,  # type: ignore[arg-type]
-        overlay=str(s.get("overlay") or "")[:200],
-        voiceover=str(s.get("voiceover") or "")[:2000],
-        visual_keywords=str(s.get("visual_keywords") or "")[:200],
-        duration_sec=float(s.get("duration_sec") or 4.0),
-        transition=tr,  # type: ignore[arg-type]
+        id=f"s{index + 1}",
+        phase=phase if phase in ("hook", "body", "cta") else "",
+        overlay=str(raw.get("overlay") or "")[:200],
+        voiceover=str(raw.get("voiceover") or "").strip()[:4000],
+        visual_keywords=str(raw.get("visual_keywords") or "")[:100].strip(),
+        duration_sec=duration, transition=transition if transition in ("cut", "fade") else "cut",
     )
 
 
-class StudioProjectService:
-    """Orchestrates reel generation and project JSON persistence."""
+def _reuse_matching_clips(scenes: list[SceneModel], clips: list[dict]) -> list[dict]:
+    available = {
+        scene.visual_keywords.casefold(): clip
+        for scene, clip in zip(scenes, clips) if scene.visual_keywords and clip
+    }
+    reuses: Counter[str] = Counter()
+    result = []
+    for scene, clip in zip(scenes, clips):
+        match = available.get(scene.visual_keywords.casefold()) if not clip else None
+        if match:
+            filename = match["video_file"]
+            reuses[filename] += 1
+            slack = max(0, match["video_duration_sec"] - scene.duration_sec)
+            clip = {**match, "trim_start_sec": slack * min(0.85, reuses[filename] * 0.35)}
+        result.append(clip)
+    return result
 
+
+def _render_whiteboard_clips(
+    root: Path, scenes: list[SceneModel], durations: list[float], width: int, height: int,
+    *, storyboards: list[object], voices: list[Narration | None], opening: float,
+) -> list[dict]:
+    from app.services.studio.whiteboard import render_whiteboard_scene
+
+    def render(index: int, scene: SceneModel, duration: float) -> dict:
+        destination = root / f"whiteboard_{index + 1:02d}.mp4"
+        actual = render_whiteboard_scene(
+            destination,
+            title=scene.overlay or scene.visual_keywords,
+            visual_keywords=scene.visual_keywords,
+            text=scene.voiceover,
+            duration=duration,
+            width=width,
+            height=height,
+            index=index,
+            storyboard=storyboards[index],
+            narration=voices[index],
+            lead=opening if index == 0 else 0,
+        )
+        return {"video_file": destination.name, "video_duration_sec": actual}
+
+    with ThreadPoolExecutor(max_workers=min(3, len(scenes))) as executor:
+        jobs = [
+            executor.submit(render, index, scene, duration)
+            for index, (scene, duration) in enumerate(zip(scenes, durations, strict=True))
+        ]
+        return [job.result() for job in jobs]
+
+
+class StudioProjectService:
     def __init__(self, storage: StudioStorage, settings: Settings) -> None:
         self._storage = storage
         self._settings = settings
@@ -171,197 +165,193 @@ class StudioProjectService:
         voice_style: VoiceStyle,
         stock_provider: StockProvider,
         target_duration_sec: float | None = None,
-        tts_provider: TtsProvider = "kitten",
+        tts_provider: TtsProvider = "auto",
         kitten_voice: KittenVoice = "Jasper",
         kitten_model: KittenModelId = "KittenML/kitten-tts-mini-0.8",
+        *,
+        input_mode: str = "idea",
+        video_mode: VideoMode = "stock",
+        narration: bool = True,
+        opening_pause_sec: float = 0.45,
+        edge_voice: str | None = None,
+        kokoro_voice: str | None = None,
+        visual_hint: str = "",
+        format: StudioFormat = "vertical",
+        example: bool = False,
     ) -> StudioProjectModel:
-        pipeline_t0 = time.perf_counter()
-        logger.info(
-            "Studio pipeline: script LLM start prompt=%r tone=%s",
-            _preview(prompt, 160),
-            tone,
-        )
-        script_t0 = time.perf_counter()
-        raw = generate_reel_script(prompt, tone, target_duration_sec=target_duration_sec)
-        scenes_raw = raw.get("scenes") or []
-        logger.info(
-            "Studio pipeline: script LLM done scenes=%d title=%r in %.2fs",
-            len(scenes_raw),
-            _preview(str(raw.get("title") or ""), 100),
-            time.perf_counter() - script_t0,
-        )
+        if example and video_mode == "whiteboard":
+            sample_prompt = (
+                "Explain the two-minute rule for getting started. Keep it around 12 seconds. "
+                "Show a two-minute timer and a checklist, then briefly show how to start a bigger task."
+            )
+            raw, warning = _plan(sample_prompt, "idea", tone, target_duration_sec, "", video_mode)
+            if warning:
+                raw, warning = _whiteboard_example_plan(), "This sample uses text callouts because drawing generation was unavailable."
+        else:
+            raw, warning = _plan(prompt, input_mode, tone, target_duration_sec, visual_hint, video_mode)
+        planned = raw["scenes"][:20]
+        prepared = [_scene_model(item, i) for i, item in enumerate(planned)]
+        if visual_hint and video_mode == "stock":
+            prepared = [scene.model_copy(update={"visual_keywords": visual_hint}) for scene in prepared]
+        if not prepared:
+            raise ValueError("The script needs at least one scene.")
         project_id = str(uuid.uuid4())
         root = self._storage.project_dir(project_id)
-        root.mkdir(parents=True, exist_ok=True)
-        logger.info("Studio pipeline: project_id=%s output_dir=%s", project_id, root)
+        root.mkdir(parents=True, exist_ok=False)
+        settings = self._settings
+        available_voices = installed_voices(settings.kokoro_model_dir) if narration and tts_provider in ("auto", "kokoro") else {}
+        speaker = kokoro_voice or (DEFAULT_VOICE if DEFAULT_VOICE in available_voices else next(iter(available_voices), None))
+        claimed: set[str] = set()
+        lock = Lock()
+        stock_deadline = monotonic() + 18
 
-        coverr = CoverrAnalyzer()
-        pexels = PexelsAnalyzer()
-        pixabay = PixabayAnalyzer()
+        def reserve(url: str) -> bool:
+            with lock:
+                if url in claimed:
+                    return False
+                claimed.add(url)
+                return True
 
-        scenes_in = [_scene_dict_to_model(s, i) for i, s in enumerate(scenes_raw)]
-        if not scenes_in:
-            raise ValueError("No scenes in script")
+        def speak(scene: SceneModel) -> Narration | None:
+            if not narration or not scene.voiceover:
+                return None
+            try:
+                return synthesize_scene_audio(
+                    scene.voiceover, root / f"voice_{scene.id}", kitten_model=kitten_model,
+                    kitten_sample_rate=settings.kitten_sample_rate,
+                    edge_tts_voice=EDGE_VOICES.get(edge_voice, settings.edge_tts_voice),
+                    voice_style=voice_style, kitten_voice=kitten_voice,
+                    tts_provider="kitten" if tts_provider == "auto" else tts_provider,
+                    piper_path=piper_model_path(settings),
+                )
+            except RuntimeError as exc:
+                logger.warning("Scene voice unavailable: %s", exc)
+                return None
 
-        scenes_out: list[SceneModel] = []
-        t_cursor = 0.0
-        s = self._settings
-        n_scenes = len(scenes_in)
-
-        for i, sc in enumerate(scenes_in):
-            scene_t0 = time.perf_counter()
-            logger.info(
-                "Studio pipeline: scene %d/%d id=%s phase=%s start TTS voiceover_len=%d",
-                i + 1,
-                n_scenes,
-                sc.id,
-                sc.phase or "?",
-                len((sc.voiceover or "").strip()),
-            )
-            base = root / f"scene_{i:02d}"
-            audio_path, audio_dur, _sr = synthesize_scene_audio(
-                sc.voiceover,
-                base.with_suffix(""),
-                kitten_model=kitten_model,
-                kitten_sample_rate=s.kitten_sample_rate,
-                edge_tts_voice=s.edge_tts_voice,
-                voice_style=voice_style,
-                kitten_voice=kitten_voice,
-                tts_provider=tts_provider,
-            )
-            rel_audio = audio_path.name
-            dur = max(float(sc.duration_sec), audio_dur + 0.12, 0.8)
-            logger.info(
-                "Studio pipeline: scene %d/%d TTS done file=%s audio_dur=%.2fs scene_dur=%.2fs in %.2fs",
-                i + 1,
-                n_scenes,
-                rel_audio,
-                audio_dur,
-                dur,
-                time.perf_counter() - scene_t0,
+        def find_footage(scene: SceneModel) -> dict:
+            if example:
+                return {
+                    "video_file": "alpine.mp4", "video_duration_sec": 12,
+                    "stock_credit": "Luca Bravo / Unsplash", "stock_page": "https://unsplash.com/photos/ESkw2ayO2As",
+                    "stock_query_used": "Alpine lake", "trim_start_sec": float(scene.id[1:]) * 1.3,
+                }
+            return attach_stock(
+                root, scene.visual_keywords, stock_provider, format,
+                scene.duration_sec, reserve=reserve, deadline=stock_deadline,
             )
 
-            url, used_q = _pick_stock_url(sc.visual_keywords, stock_provider, coverr, pexels, pixabay)
-            rel_video = None
-            if url:
-                raw_path = root / f"scene_{i:02d}_stock.mp4"
-                try:
-                    download_stock_into_project(url, raw_path)
-                    rel_video = raw_path.name
-                    logger.info(
-                        "Studio pipeline: scene %d/%d stock attached query=%r file=%s",
-                        i + 1,
-                        n_scenes,
-                        _preview(used_q or "", 100),
-                        rel_video,
+        try:
+            if example and video_mode == "stock":
+                self._make_sample_clip(root)
+            voices: list[Narration | None] | None = None
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                voice_job = None
+                if speaker in available_voices and settings.kokoro_model_dir:
+                    voice_job = executor.submit(
+                        synthesize_continuous_narration, [scene.voiceover for scene in prepared],
+                        root / "narration.wav", settings.kokoro_model_dir, speaker, voice_style, STUDIO_FPS,
                     )
-                except Exception as e:
-                    logger.warning("Video download failed: %s", e)
-            else:
-                logger.info(
-                    "Studio pipeline: scene %d/%d no stock clip (keywords=%r)",
-                    i + 1,
-                    n_scenes,
-                    _preview(sc.visual_keywords, 100),
-                )
+                footage_jobs = [executor.submit(find_footage, scene) for scene in prepared] if video_mode == "stock" else []
+                if voice_job:
+                    try:
+                        voices = voice_job.result()
+                    except RuntimeError:
+                        logger.exception("Studio Kokoro narration failed")
+                if voices is None:
+                    if narration and tts_provider != "kokoro":
+                        voice_jobs = [executor.submit(speak, scene) for scene in prepared]
+                        voices = [job.result() for job in voice_jobs]
+                    else:
+                        voices = [None] * len(prepared)
+                clips = [job.result() for job in footage_jobs]
+            if video_mode == "stock":
+                clips = _reuse_matching_clips(prepared, clips)
 
-            scenes_out.append(
-                sc.model_copy(
-                    update={
-                        "duration_sec": dur,
-                        "tts_duration_sec": float(audio_dur),
-                        "start_sec": t_cursor,
-                        "video_file": rel_video,
-                        "audio_file": rel_audio,
-                        "stock_query_used": used_q,
-                    }
+            continuous = all(voice and voice.offset is not None for voice in voices)
+            durations = [
+                (voice.duration if continuous else max(1.0, voice.duration + 0.18)) if voice else scene.duration_sec
+                for scene, voice in zip(prepared, voices)
+            ]
+            # Match the video frame grid so the first edit doesn't interrupt a phoneme.
+            opening = round(opening_pause_sec * STUDIO_FPS) / STUDIO_FPS
+            durations[0] += opening
+            if target_duration_sec is not None:
+                extra = max(0.0, target_duration_sec - sum(durations))
+                if continuous:
+                    durations[-1] += extra
+                else:
+                    durations = [duration + extra / len(durations) for duration in durations]
+
+            width, height = FORMATS[format]
+            title = "The slower trail" if example and video_mode == "stock" else str(raw.get("title") or "Untitled Reel")[:120]
+            if video_mode == "whiteboard":
+                clips = _render_whiteboard_clips(
+                    root, prepared, durations, width, height,
+                    storyboards=[item.get("whiteboard") for item in planned], voices=voices, opening=opening,
                 )
+            cursor = 0.0
+            captions = []
+            scenes = []
+            for index, (scene, voice, clip, duration) in enumerate(zip(prepared, voices, clips, durations)):
+                lead = opening if index == 0 else 0.0
+                scene = scene.model_copy(update={
+                    **clip, "audio_file": voice.path.name if voice else None,
+                    "audio_offset_sec": voice.offset if voice else None,
+                    "audio_delay_sec": lead if voice else 0,
+                    "tts_duration_sec": voice.duration if voice else 0.0,
+                    "duration_sec": duration, "start_sec": cursor,
+                })
+                scenes.append(scene)
+                caption_window = scene.model_copy(update={"start_sec": cursor + lead, "duration_sec": duration - lead})
+                captions.extend(scene_captions(caption_window, voice, width, height))
+                cursor += duration
+
+            project = StudioProjectModel(
+                id=project_id, width=width, height=height, fps=STUDIO_FPS,
+                title=title,
+                tone=tone, voice_style=voice_style, tts_provider=tts_provider, kitten_model=kitten_model,
+                kitten_voice=kitten_voice,
+                script=ScriptHookBodyCta.model_validate({k: str(raw.get(k) or "") for k in ("hook", "body", "cta")}),
+                scenes=scenes, textLayers=captions,
+                audio=AudioMixModel(fadeInSec=0.06, fadeOutSec=0.12) if continuous else AudioMixModel(),
+                meta={
+                    "prompt": prompt, "stock_provider": stock_provider, "input_mode": input_mode, "video_mode": video_mode,
+                    "narration_requested": narration, "warning": warning, "example": example,
+                    "voice_engines": sorted({voice.engine for voice in voices if voice}),
+                    "kokoro_voice": speaker if continuous else None, "edge_voice": edge_voice,
+                    "opening_pause_sec": opening_pause_sec,
+                },
             )
-            t_cursor += dur
+            self.save(project)
+            return project
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
 
-        if target_duration_sec and float(target_duration_sec) > 0:
-            scenes_out = _fit_scene_durations(scenes_out, float(target_duration_sec))
-
-        total_timeline_sec = sum(float(s.duration_sec) for s in scenes_out)
-
-        script = ScriptHookBodyCta(
-            hook=str(raw.get("hook") or ""),
-            body=str(raw.get("body") or ""),
-            cta=str(raw.get("cta") or ""),
-        )
-
-        text_layers: list[TextLayerModel] = []
-        for i, sc in enumerate(scenes_out):
-            raw_scene = (raw.get("scenes") or [])[i] if i < len(raw.get("scenes") or []) else {}
-            hw = raw_scene.get("highlight_words") or []
-            if isinstance(hw, str):
-                hw = [w.strip() for w in hw.split(",") if w.strip()]
-            if not isinstance(hw, list):
-                hw = []
-            vo = (sc.voiceover or "").strip()
-            sub_text = vo[:520] if vo else (sc.overlay or " ").strip()[:200]
-            if not sub_text.strip():
-                sub_text = " "
-            # Bottom safe-area subtitles (voice-aligned: same window as scene audio).
-            text_layers.append(
-                TextLayerModel(
-                    id=f"overlay_{sc.id}",
-                    text=sub_text,
-                    x=100.0,
-                    y=1540.0,
-                    width=880.0,
-                    fontSize=34 if len(sub_text) > 140 else 38,
-                    start=sc.start_sec,
-                    end=sc.start_sec + sc.duration_sec,
-                    zIndex=20 + i,
-                    highlightWords=[str(w) for w in hw][:12],
-                    strokeWidth=4,
-                    shadowBlur=14,
-                    animation="fade"
-                    if sc.transition == "fade"
-                    else "pop"
-                    if sc.transition == "zoom"
-                    else "slide",
-                )
-            )
-
-        project = StudioProjectModel(
-            id=project_id,
-            title=str(raw.get("title") or "Reel")[:120],
-            tone=tone,
-            voice_style=voice_style,
-            tts_provider=tts_provider,
-            kitten_voice=kitten_voice,
-            kitten_model=kitten_model,
-            script=script,
-            scenes=scenes_out,
-            textLayers=text_layers,
-            audio=AudioMixModel(),
-            meta={
-                "prompt": prompt,
-                "stock_provider": stock_provider,
-                "target_duration_sec": target_duration_sec,
-            },
-        )
-
-        logger.info(
-            "Studio pipeline: saving project.json scenes=%d total_timeline_sec=%.2fs elapsed=%.2fs",
-            len(scenes_out),
-            total_timeline_sec,
-            time.perf_counter() - pipeline_t0,
-        )
-        self.save(project)
-        logger.info("Studio pipeline: complete project_id=%s", project_id)
-        return project
+    def _make_sample_clip(self, root: Path) -> None:
+        source = Path(__file__).resolve().parents[2] / "assets" / "alpine-lake.jpg"
+        run_ffmpeg([
+            "-i", str(source), "-vf",
+            "scale=1680:-2,zoompan=z='1+0.00035*on':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=288:s=1280x854:fps=24,setsar=1",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast",
+            "-crf", "22", "-movflags", "+faststart", str(root / "alpine.mp4"),
+        ])
+        shutil.copyfile(source, root / "alpine.jpg")
 
     def load(self, project_id: str) -> StudioProjectModel:
         path = self._storage.project_json_path(project_id)
         if not path.is_file():
             raise FileNotFoundError(project_id)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return StudioProjectModel.model_validate(data)
+        return StudioProjectModel.model_validate(json.loads(path.read_text(encoding="utf-8")))
 
     def save(self, project: StudioProjectModel) -> None:
         root = self._storage.project_dir(project.id)
         root.mkdir(parents=True, exist_ok=True)
-        (root / "project.json").write_text(project.model_dump_json(indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(dir=root, suffix=".tmp", mode="w", encoding="utf-8", delete=False) as file:
+            temp = Path(file.name)
+            try:
+                file.write(project.model_dump_json(indent=2))
+                file.flush()
+                temp.replace(root / "project.json")
+            finally:
+                temp.unlink(missing_ok=True)

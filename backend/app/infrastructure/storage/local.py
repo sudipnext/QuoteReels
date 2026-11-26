@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from fastapi import HTTPException, status
 
@@ -18,7 +19,12 @@ class StudioStorage:
         return self._root
 
     def project_dir(self, project_id: str) -> Path:
-        return self._root / project_id
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+        path = self._root / project_id
+        if path.is_symlink():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+        return path
 
     def project_json_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "project.json"

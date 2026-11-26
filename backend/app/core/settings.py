@@ -49,6 +49,8 @@ class Settings(BaseSettings):
         validation_alias="KITTEN_MODEL",
     )
     kitten_sample_rate: int = Field(default=24000, validation_alias="KITTEN_SAMPLE_RATE")
+    piper_model_path: str | None = Field(default=None, validation_alias="PIPER_MODEL_PATH")
+    kokoro_model_dir: str | None = Field(default=None, validation_alias="KOKORO_MODEL_DIR")
     edge_tts_voice: str = Field(
         default="en-US-GuyNeural",
         validation_alias="EDGE_TTS_VOICE",

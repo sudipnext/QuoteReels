@@ -10,7 +10,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    # Edge TTS, Groq, stock APIs need working DNS (avoids "Temporary failure in name resolution")
+    # Edge TTS, OpenRouter, and stock APIs need working DNS.
     dns:
       - 8.8.8.8
       - 8.8.4.4

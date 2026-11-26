@@ -77,7 +77,7 @@ class PexelsAPI:
 
 import logging
 from typing import Dict, Optional, List, Any
-from app.infrastructure.llm.gemini import GeminiAPI
+from app.infrastructure.llm.openai_compatible import TextModelClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -87,7 +87,7 @@ logger = logging.getLogger(__name__)
 
 class PexelsAnalyzer:
     def __init__(self):
-        self.gemini = GeminiAPI()
+        self.text_model = TextModelClient()
         self.pexels = PexelsAPI()
         logger.info("PexelsAPI initialized successfully for PexelsAnalyzer.")
         
@@ -151,13 +151,13 @@ class PexelsAnalyzer:
     def get_video_url(self, quote: str, quote_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         1. Get quote (Input parameter)
-        2. Use Gemini API to generate a search parameter for Pexels.
+        2. Use text model to generate a search parameter for Pexels.
         3. Search videos on Pexels.
         4. Extract video URLs.
         5. Return a dictionary with quote, search query, video URLs, and Pexels info.
         """
-        if not self.gemini:
-            logger.error("GeminiAPI client not available in PexelsAnalyzer.")
+        if not self.text_model:
+            logger.error("TextModelClient client not available in PexelsAnalyzer.")
             return None
         if not self.pexels:
             logger.error("PexelsAPI client not available in PexelsAnalyzer.")
@@ -165,12 +165,12 @@ class PexelsAnalyzer:
 
         try:
             logger.info(f"PexelsAnalyzer: Analyzing quote to find video: '{quote}'")
-            # Use quote_type as part of the context for Gemini if available
+            # Use quote_type as part of the context for the text model if available
             search_context = f"{quote_type} quote: {quote}" if quote_type else quote
-            search_query = self.gemini.give_nice_searchable_parameter_for_given_text(search_context, provider='pixels')
+            search_query = self.text_model.give_nice_searchable_parameter_for_given_text(search_context, provider='pixels')
             
             if not search_query or not search_query.strip():
-                logger.warning(f"PexelsAnalyzer: Gemini did not return a valid search query for quote: '{quote}'")
+                logger.warning(f"PexelsAnalyzer: the text model did not return a valid search query for quote: '{quote}'")
                 return None
             
             logger.info(f"PexelsAnalyzer: Generated Pexels search query: '{search_query}' for quote: '{quote}'")

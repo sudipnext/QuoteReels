@@ -1,135 +1,81 @@
-# QuoteReels
+# QuoteReels Studio
 
-![QuoteReels](https://img.shields.io/badge/QuoteReels-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+QuoteReels turns a prompt into an editable short video with narration and timed captions. It can assemble stock footage or draw an animated whiteboard explainer, then export an H.264/AAC MP4.
 
-QuoteReels is a FastAPI + React stack that automates the creation of short-form video content. It fetches random or custom quotes, analyzes them using the Gemini AI API, downloads relevant background videos from Coverr, Pexels, or Pixabay, and generates a professional video output with AI voiceover.
+## Run locally
 
-## ✨ Features
+Use Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22.12 or newer, and FFmpeg with `ffprobe`, `libx264`, and `libass`. On Debian or Ubuntu the `ffmpeg` and `fonts-dejavu-core` packages cover rendering.
 
-- 🔄 **Automated Quote Fetching**: Get daily random quotes or use your own custom quotes
-- 🧠 **AI-Powered Analysis**: Uses Gemini AI to categorize and analyze quotes for best video match
-- 🎥 **Smart Video Selection**: Downloads relevant background videos from Coverr, Pexels, or Pixabay
-- 🗣️ **AI Voiceover**: Choose from dozens of realistic voices for text-to-speech narration
-- 🎬 **Professional Video Generation**: Creates social media-ready vertical videos (9:16)
-- ⚡ **Fast & Memory-Efficient**: Optimized video processing with MoviePy
-- 🚀 **API & Web UI**: User-friendly web interface and REST API endpoints
-- 📥 **Download & Preview**: Instantly preview and download your generated videos
+Create a root `.env` with the providers you plan to use. Keep this file local.
 
-## 🚀 Installation
+```dotenv
+PEXELS_API_KEY=
+PIXABAY_API_KEY=
+COVERR_API_KEY=
+```
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/sudipnext/QuoteReels.git
-   ```
+Start the API from the repository root.
 
-2. **Navigate to the project directory:**
-   ```bash
-   cd QuoteReels
-   ```
+```sh
+uv sync --directory backend --locked --python 3.12
+uv run --directory backend --no-sync uvicorn asgi:app --host 127.0.0.1 --port 8000
+```
 
-3. **Install [uv](https://docs.astral.sh/uv/getting-started/installation/)** (if you do not already have it).
+In a second terminal, start the editor.
 
-4. **Create a virtual environment and install dependencies** (Python code and `pyproject.toml` live in `backend/`):
-   ```bash
-   cd backend
-   uv sync
-   ```
-   This reads `backend/pyproject.toml` and `backend/uv.lock`, creates `backend/.venv`, and installs dependencies.
-
-5. **Set up environment variables:**
-   Create a `.env` file in the **repository root** (next to `backend/` and `frontend/`) with the following variables:
-   ```
-   GEMINI_API_KEY=your_gemini_api_key
-   COVERR_API_KEY=your_coverr_api_key
-   PEXELS_API_KEY=your_pexels_api_key
-   PIXABAY_API_KEY=your_pixabay_api_key
-   ```
-
-## 📋 Usage
-
-### React frontend (recommended UI)
-
-From the repository root:
-
-```bash
+```sh
 cd frontend
-npm install
-npm run dev
+npm ci
+npm run dev -- --host 127.0.0.1
 ```
 
-The Vite dev server proxies `/api` to `http://127.0.0.1:8000` (FastAPI). Start the API from `backend/` (see below).
+Open [the studio](http://127.0.0.1:5173/) or [the API documentation](http://127.0.0.1:8000/docs). With a built frontend present at API startup, FastAPI also serves it at [the studio UI mount](http://127.0.0.1:8000/studio-ui/).
 
-### FastAPI studio (port 8000)
+## Make and edit a reel
 
-From `backend/`:
+1. Describe what the reel should cover. Pick **Stock** for real footage or **Whiteboard** for animated illustrations, labels, and arrows. Choose the aspect ratio, then click **Generate reel**. **Try sample** opens a ready-to-edit project.
+2. Select a scene and scrub the timeline. Use **Split**, **Trim in**, or **Trim out** to cut at the playhead. Drag clips to reorder them, or use the scene arrows. The toolbar also has duplicate, delete, undo, redo, and **Add clip**. Start from an empty timeline by uploading a clip.
+3. Use **Clip** to crop, scale, move, or replace footage. **Fit inside** lets you shrink a shot and place it within the frame. Drag the preview to move it and use its corner handle to resize.
+4. Use **Captions** to edit a caption segment and style the reel’s captions. Use **Audio** to add a music track and mix it with narration. Change the opening pause under **Advanced configuration** before generation.
+5. Click **Save** to keep your edits. Export at the original resolution or choose 720p in **Advanced configuration**. Click **Export MP4**, then **Download MP4**.
 
-```bash
-uv run uvicorn asgi:app --reload --host 0.0.0.0 --port 8000
+The default frame is 9:16. Square and landscape reels are also supported. Uploaded and downloaded footage keeps its aspect ratio when cropped or fitted. **Advanced configuration** holds voice, delivery, length, opening pause, and stock preferences. Whiteboard creates fresh vector drawings from each scene's narration and uses word timings to reveal them. Arrows appear when the scene calls for a connection. Whiteboard scenes render locally and share the same timeline and export tools. Projects and MP4s are stored under `output/studio/`.
+
+## Optional providers
+
+The prompt planner drafts a script through the OpenAI-compatible Chat Completions API. Set `OPENROUTER_API_KEY` to use [DeepSeek V4.1 Flash](https://openrouter.ai/deepseek/deepseek-v4.1-flash), the default OpenRouter model. To select another OpenRouter model, set `OPENROUTER_MODEL`. For a different compatible endpoint, set `MODEL_PROVIDER=openai` along with `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. When no model is configured, the built-in scene planner uses the prompt text for narration.
+
+Auto narration prefers local **Kokoro** when configured. Its English presets are Heart, Bella, and Michael. Kokoro reads across scene boundaries in one narration track and supplies predicted word timings for the edit and captions. Other available engines include local KittenTTS, local Piper, and online Edge voices.
+
+To add Kokoro, use the CPU runtime and official model files.
+
+```sh
+uv sync --directory backend --locked --python 3.12 --group kokoro-tts
+mkdir -p output/voices/kokoro/voices
+kokoro_url=https://huggingface.co/hexgrad/Kokoro-82M/resolve/main
+for model_file in config.json kokoro-v1_0.pth; do
+  curl -fL "$kokoro_url/$model_file" -o "output/voices/kokoro/$model_file"
+done
+for voice in af_heart af_bella am_michael; do
+  curl -fL "$kokoro_url/voices/$voice.pt" -o "output/voices/kokoro/voices/$voice.pt"
+done
 ```
 
-Or from the repository root:
+Set `KOKORO_MODEL_DIR=output/voices/kokoro` in `.env` and restart the API. See the [Kokoro model card](https://huggingface.co/hexgrad/Kokoro-82M).
 
-```bash
-uv run --directory backend uvicorn asgi:app --reload --host 0.0.0.0 --port 8000
+To add **KittenTTS** locally, install the optional group with `uv sync --directory backend --locked --group studio-tts`. The model weights are downloaded on first use.
+
+To use **Piper**, install it after the base dependencies and download a voice. Keep the model and its JSON configuration together.
+
+```sh
+uv sync --directory backend --locked --python 3.12 --group piper-tts
+backend/.venv/bin/python -m piper.download_voices --data-dir output/voices en_US-ljspeech-medium
 ```
 
-### Studio API
+Set `PIPER_MODEL_PATH=output/voices/en_US-ljspeech-medium.onnx` in the root `.env` and restart the API. See the [Piper voice documentation](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/VOICES.md).
 
-Interactive docs: `http://127.0.0.1:8000/docs`. Main surface is under **`/api/v1/studio`** (generate, load/save project, export, asset files).
+## Compose
 
-### Docker (backend + frontend)
+From the repository root, run `docker compose up --build` or `podman compose up --build` on a system with a working Compose provider and container runtime. The Compose configuration exposes the editor on port 5173 and the API on port 8000. The `studio-output` volume keeps projects between runs.
 
-From the **repository root**, with a **`.env`** file next to `docker-compose.yml` (same keys as in step 5 above):
-
-```bash
-docker compose up --build
-```
-
-- **Frontend:** http://localhost:5173 — Vite proxies `/api` to the `backend` service.
-- **API docs:** http://localhost:8000/docs  
-- Generated studio assets persist in the **`studio-output`** Docker volume under `/repo/output` in the backend container.
-
-If the backend logs **DNS / name resolution** errors (for example Edge TTS to `speech.platform.bing.com`), `docker-compose.yml` sets public DNS (`8.8.8.8`). On locked-down networks, replace those with your resolver or use a `docker-compose.override.yml`.
-
-## 🤝 Contributing
-
-We welcome contributions to QuoteReels! Here's how you can help:
-
-1. **Fork the repository** on GitHub
-2. **Create a new branch** for your feature or bugfix
-   ```bash
-   git checkout -b feature/amazing-feature
-   ```
-3. **Make your changes** and commit them
-   ```bash
-   git commit -m 'Add an amazing feature'
-   ```
-4. **Push to your branch**
-   ```bash
-   git push origin feature/amazing-feature
-   ```
-5. **Open a Pull Request**
-
-### Contribution Guidelines
-
-- Follow the existing code style and conventions
-- Add tests (e.g. `pytest`) when you introduce automated coverage
-- Keep pull requests focused on a single topic
-- Document any new functions, classes or modules
-- Update the README if necessary
-
-## 📜 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## 🙏 Acknowledgements
-
-- [FastAPI](https://fastapi.tiangolo.com/) - Web framework
-- [Gemini AI](https://ai.google.dev/gemini-api) - AI analysis
-- [Coverr](https://coverr.co/) - Video resources
-- [Pexels](https://pexels.com/) - Video resources
-- [Pixabay](https://pixabay.com/) - Video resources
-- [MoviePy](https://zulko.github.io/moviepy/) - Video editing library
-- [Edge TTS](https://github.com/ranyelhousieny/edge-tts) - Text-to-speech voices
+The stock sample includes a photograph of Lago di Braies by [Luca Bravo](https://unsplash.com/photos/ESkw2ayO2As), with a crop and slow push-in. The generation screens use the Sprinting and Levitate animations from [Pablo Stanley’s CC0 Open Doodles](https://www.opendoodles.com/about). QuoteReels is distributed under the [MIT License](LICENSE).

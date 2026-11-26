@@ -1,3 +1,3 @@
-from app.infrastructure.llm.gemini import GeminiAPI, GeminiAPIError
+from app.infrastructure.llm.openai_compatible import TextModelClient, TextModelError
 
-__all__ = ["GeminiAPI", "GeminiAPIError"]
+__all__ = ["TextModelClient", "TextModelError"]

@@ -125,7 +125,7 @@ class PixabayAPI:
         return self._make_request(params=params)
 
 from typing import List, Dict, Optional, Any
-from app.infrastructure.llm.gemini import GeminiAPI, GeminiAPIError
+from app.infrastructure.llm.openai_compatible import TextModelClient, TextModelError
 import logging
 
 logging.basicConfig(
@@ -136,12 +136,11 @@ logger = logging.getLogger(__name__)
 
 
 """
-This analyzer should be able to get the random quote USING THE GEMINI and then with that text it should generate a descriptive search parameter using gemini and then it should finally call the pixabay api to get the all video through the query before making a query and then it should finally call the pixabay api video api to get the video download url and then return the video url.
 """
 
 class PixabayAnalyzer:
     def __init__(self):
-        self.gemini = GeminiAPI()
+        self.text_model = TextModelClient()
         self.pixabay = PixabayAPI()
         logger.info("PixabayAPI initialized successfully for PixabayAnalyzer.") # Changed for consistency
 
@@ -175,14 +174,14 @@ class PixabayAnalyzer:
     def get_video_url(self, quote: str, quote_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         1. Get video Quote (Input parameter)
-        2. Using the Gemini API to analyze the quote and get the most relevant search parameter for that quote to search for the video
+        2. Using the text model to analyze the quote and get the most relevant search parameter for that quote to search for the video
         3. Do the video search from the pixabay API
         4. Get the video download url from the pixabay API using _extract_video_urls
         5. Return a dictionary containing the video download urls and other relevant info.
         6. If there is no video found for the quote or an error occurs, then return None.
         """
-        if not self.gemini:
-            logger.error("Analyzer: GeminiAPI client not available.")
+        if not self.text_model:
+            logger.error("Analyzer: TextModelClient client not available.")
             return None
         if not self.pixabay:
             logger.error("Analyzer: PixabayAPI client not available.")
@@ -191,10 +190,10 @@ class PixabayAnalyzer:
         try:
             logger.info(f"Analyzer: Analyzing quote to find video: '{quote}'")
             search_context = f"{quote_type} quote: {quote}" if quote_type else quote
-            search_query = self.gemini.give_nice_searchable_parameter_for_given_text(search_context, provider='pixabay')
+            search_query = self.text_model.give_nice_searchable_parameter_for_given_text(search_context, provider='pixabay')
             
             if not search_query or not search_query.strip():
-                logger.warning(f"Analyzer: Gemini did not return a valid search query for quote: '{quote}'")
+                logger.warning(f"Analyzer: the text model did not return a valid search query for quote: '{quote}'")
                 return None
             
             logger.info(f"Analyzer: Generated Pixabay search query: '{search_query}' for quote: '{quote}'")
@@ -248,8 +247,8 @@ class PixabayAnalyzer:
                 logger.warning(f"Analyzer: No videos found or empty response from Pixabay for search query: '{search_query}'. Response: {response}")
                 return None
 
-        except GeminiAPIError as e:
-            logger.error(f"Analyzer: Gemini API error during search query generation for quote '{quote}': {str(e)}")
+        except TextModelError as e:
+            logger.error(f"Analyzer: text model error during search query generation for quote '{quote}': {str(e)}")
             return None
         except Exception as e:
             logger.error(f"Analyzer: Unexpected error in get_video_url for quote '{quote}': {str(e)}", exc_info=True)

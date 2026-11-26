@@ -1,4 +1,4 @@
-"""High-level render orchestration (MoviePy export lives in ``exporter``)."""
+"""High-level render orchestration for the FFmpeg exporter."""
 
 from __future__ import annotations
 

@@ -4,8 +4,8 @@ from typing import Literal
 
 VoiceStyle = Literal["calm", "energetic", "dramatic"]
 
-# Local KittenTTS first with Edge fallback, or Microsoft Edge TTS only.
-TtsProvider = Literal["kitten", "edge"]
+TtsProvider = Literal["auto", "kokoro", "kitten", "edge"]
+KokoroVoice = Literal["af_heart", "af_bella", "am_michael"]
 
 # Built-in speakers for Kitten TTS v0.8 models (same names across mini/micro/nano).
 KITTEN_MINI_VOICES: tuple[str, ...] = ("Bella", "Bruno", "Hugo", "Jasper", "Kiki", "Leo", "Luna", "Rosie")
