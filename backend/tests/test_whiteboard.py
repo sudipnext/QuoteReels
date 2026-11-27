@@ -9,7 +9,7 @@ from app.domain.studio.schema import GenerateStudioRequest
 from app.infrastructure.storage.local import StudioStorage
 from app.services.audio.tts_service import Narration
 from app.services.studio.generator import StudioProjectService
-from app.services.studio.whiteboard import Board
+from app.services.studio.whiteboard import Board, _phase
 from app.services.studio.whiteboard_story import Arrow, Drawing, read_storyboard, read_stroke, reveal_schedule
 
 
@@ -38,8 +38,8 @@ class WhiteboardStoryboardTests(unittest.TestCase):
             ],
         })
         nodes, links = reveal_schedule(text, voice, 5, 0.4, 24, drawings, arrows)
-        self.assertAlmostEqual(nodes[0].start, 0.7)
-        self.assertAlmostEqual(nodes[1].start, 3.2)
+        self.assertAlmostEqual(nodes[0].base.start, 0.7)
+        self.assertAlmostEqual(nodes[1].base.start, 3.2)
         self.assertEqual(len(links), 1)
         self.assertAlmostEqual(links[0][1].start, 1.8)
         self.assertEqual(reveal_schedule(text, voice, 5, 0.4, 24, drawings, [])[1], [])
@@ -68,6 +68,37 @@ class WhiteboardStoryboardTests(unittest.TestCase):
         shaft = board.arrows[0][0].points
         self.assertGreater(shaft[0][1], shaft[-1][1])
 
+    def test_later_strokes_build_the_same_drawing_at_spoken_cues(self):
+        text = "The battery starts empty. Charge builds and the last bar fills."
+        words = [(i * 0.45, i * 0.45 + 0.3, word) for i, word in enumerate(text.split())]
+        voice = Narration(Path("narration.wav"), 5.5, "Kokoro", words)
+        drawings, arrows = read_storyboard({"drawings": [{
+            "label": "Battery", "cue": "battery", "strokes": ["R 18 33 60 34"],
+            "details": [
+                {"cue": "Charge builds", "strokes": ["R 24 39 12 22"]},
+                {"cue": "last bar fills", "strokes": ["R 56 39 12 22"]},
+                {"cue": "loses power", "strokes": ["M 18 20 L 78 20"]},
+                {"cue": "starts empty", "strokes": ["R -1 1 2 3"]},
+            ],
+        }]})
+        nodes, _ = reveal_schedule(text, voice, 6, 0.4, 24, drawings, arrows)
+        first, second, unspoken = nodes[0].details
+        self.assertAlmostEqual(first.start, 2.2)
+        self.assertAlmostEqual(second.start, 4.0)
+        self.assertIsNone(unspoken)
+        board = Board((320, 568), "Charge builds", drawings, arrows, 0)
+        windows = board.windows(nodes, [])
+
+        def ink_at(time, detail):
+            state = tuple(_phase(time, window.start, window.end) if window else 0 for window in windows)
+            x, y = board.nodes[0].details[detail][0].points[0]
+            return board.frame(state).getpixel((round(x), round(y)))
+
+        self.assertNotEqual(ink_at(2, 0), ink_at(3, 0))
+        self.assertEqual(ink_at(3, 1), ink_at(3.9, 1))
+        self.assertNotEqual(ink_at(3.9, 1), ink_at(5.5, 1))
+        self.assertEqual(ink_at(1, 2), ink_at(5.5, 2))
+
 
 class WhiteboardPipelineTests(unittest.TestCase):
     def test_generation_with_no_mode_keeps_stock_default(self):
@@ -80,6 +111,7 @@ class WhiteboardPipelineTests(unittest.TestCase):
                 {"overlay": "Start here", "visual_keywords": "sun, plant", "voiceover": "Start here.",
                  "whiteboard": {"drawings": [{"label": "Sun", "cue": "Start", "strokes": ["E 50 50 30 30"]}]}},
                 {"overlay": "See the change", "visual_keywords": "plant, chart", "voiceover": "See the change."},
+                {"overlay": "End card", "voiceover": ""},
             ],
         }
         with TemporaryDirectory() as temp:
@@ -88,6 +120,7 @@ class WhiteboardPipelineTests(unittest.TestCase):
                 Narration(Path("narration.wav"), 3.0, "Kokoro", offset=0.0),
                 Narration(Path("narration.wav"), 4.0, "Kokoro", offset=3.0),
             ]
+            expected_duration = 8.0
 
             def render(_root, scenes, durations, width, height, *, storyboards, voices, opening):
                 self.assertEqual((width, height), (1080, 1080))
@@ -95,7 +128,7 @@ class WhiteboardPipelineTests(unittest.TestCase):
                     ("Start here", "sun, plant"), ("See the change", "plant, chart"),
                 ])
                 self.assertAlmostEqual(durations[0], 3 + 14 / 30)
-                self.assertAlmostEqual(sum(durations), 8)
+                self.assertAlmostEqual(sum(durations), expected_duration)
                 self.assertAlmostEqual(opening, 14 / 30)
                 self.assertEqual(storyboards[0]["drawings"][0]["strokes"], ["E 50 50 30 30"])
                 self.assertEqual(voices[1].offset, 3.0)
@@ -112,12 +145,17 @@ class WhiteboardPipelineTests(unittest.TestCase):
                 patch("app.services.studio.generator.attach_stock", side_effect=AssertionError("stock must stay unused")),
                 patch("app.services.studio.generator._render_whiteboard_clips", side_effect=render),
             ):
-                response = studio_generate(GenerateStudioRequest(
-                    prompt="Explain energy.", video_mode="whiteboard", format="square", tone="auto", target_duration_sec=8,
-                ), service)
-                self.assertEqual(planner.call_args.kwargs["video_mode"], "whiteboard")
+                for target, expected_duration in ((8, 8.0), (15, 7 + 14 / 30 + 0.65)):
+                    with self.subTest(target=target):
+                        response = studio_generate(GenerateStudioRequest(
+                            prompt="Explain energy.", video_mode="whiteboard", format="square",
+                            tone="auto", target_duration_sec=target,
+                        ), service)
+                        self.assertEqual(planner.call_args.kwargs["video_mode"], "whiteboard")
             project = service.load(response.project.id)
             self.assertEqual(project.meta["video_mode"], "whiteboard")
+            self.assertEqual(len(project.scenes), 2)
+            self.assertFalse(project.meta["warning"])
             self.assertEqual(project.scenes[1].video_file, "whiteboard_02.mp4")
             self.assertEqual(project.scenes[1].audio_offset_sec, 3.0)
             self.assertAlmostEqual(project.scenes[1].start_sec, 3 + 14 / 30)

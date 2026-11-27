@@ -14,7 +14,7 @@ from typing import Iterable
 from PIL import Image, ImageDraw, ImageFont
 
 from app.services.audio.tts_service import Narration
-from app.services.studio.whiteboard_story import Arrow, Drawing, Reveal, curve, read_storyboard, reveal_schedule
+from app.services.studio.whiteboard_story import Arrow, Drawing, DrawingReveal, Reveal, curve, read_storyboard, reveal_schedule
 
 Point = tuple[float, float]
 PathPoints = tuple[Point, ...]
@@ -168,16 +168,19 @@ class Node:
     radius: float
     fill: str | None
     strokes: tuple[Stroke, ...]
+    details: tuple[tuple[Stroke, ...], ...]
     label: PaintedText
 
-    def paint(self, image: Image.Image, draw: ImageDraw.ImageDraw, progress: float) -> None:
-        if progress <= 0:
-            return
-        x, y = self.center
-        radius = self.radius * _ease(progress * 3)
-        if self.fill:
+    def paint(
+        self, image: Image.Image, draw: ImageDraw.ImageDraw, progress: float, details: Iterable[float],
+    ) -> None:
+        if self.fill and progress > 0:
+            x, y = self.center
+            radius = self.radius * _ease(progress * 3)
             draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=self.fill)
         _paint_sequence(draw, self.strokes, _phase(progress, 0.02, 0.83))
+        for strokes, detail in zip(self.details, details, strict=True):
+            _paint_sequence(draw, strokes, _ease(detail))
         self.label.paint(image, _ease(_phase(progress, 0.24 if self.strokes else 0, 1.0)))
 
 
@@ -186,7 +189,8 @@ def _make_node(
 ) -> Node:
     x, y = center
     fill, accent = palette
-    points = [point for path in subject.paths for point in path]
+    all_paths = (*subject.paths, *(path for detail in subject.details for path in detail.paths))
+    points = [point for path in all_paths for point in path]
     if points:
         xs, ys = zip(*points)
         left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
@@ -194,12 +198,15 @@ def _make_node(
         scale = radius * 1.74 / max(right - left, bottom - top)
     else:
         origin_x, origin_y, scale = 0, 0, 1
-    strokes = tuple(
-        Stroke.from_path(
+    def make_stroke(path: PathPoints, color: str, thick: bool = False) -> Stroke:
+        return Stroke.from_path(
             tuple((x + (px - origin_x) * scale, y + (py - origin_y) * scale) for px, py in path),
-            INK if index == 0 else accent, max(2, round(radius * (0.048 if index == 0 else 0.042))),
+            color, max(2, round(radius * (0.048 if thick else 0.042))),
         )
-        for index, path in enumerate(subject.paths)
+    strokes = tuple(make_stroke(path, INK if index == 0 else accent, index == 0) for index, path in enumerate(subject.paths))
+    details = tuple(
+        tuple(make_stroke(path, accent) for path in detail.paths)
+        for detail in subject.details
     )
     label = _short(subject.label, 28) or "Scene idea"
     font = _font(label_size)
@@ -207,7 +214,10 @@ def _make_node(
         label_size -= 2
         font = _font(label_size)
     label_y = y + (bottom - origin_y) * scale + radius * 0.17 if points else y - font.size * 0.35
-    return Node(center, radius, fill if subject.wash or not strokes else None, strokes, _text(label, font, accent, x, label_y))
+    return Node(
+        center, radius, fill if subject.wash or not all_paths else None, strokes, details,
+        _text(label, font, accent, x, label_y),
+    )
 
 
 def _make_arrow(a: Node, b: Node, color: str) -> tuple[Stroke, ...]:
@@ -272,7 +282,7 @@ class Board:
 
         count = len(subjects)
         if count == 1:
-            radius = short * (0.21 if tall else 0.15)
+            radius = short * (0.28 if tall else 0.20)
             xs, ys = (0.5,), (0.47,)
         elif count == 4:
             radius = short * (0.11 if tall else 0.082)
@@ -323,9 +333,10 @@ class Board:
         ]
         self.arrows = [_make_arrow(self.nodes[arrow.source], self.nodes[arrow.target], INK) for arrow in arrows]
 
-    def windows(self, node_reveals: list[Reveal], arrow_reveals: list[Reveal]) -> list[Reveal]:
+    def windows(self, node_reveals: list[DrawingReveal], arrow_reveals: list[Reveal]) -> list[Reveal | None]:
         heading = [Reveal(row * 0.055, 0.4 + row * 0.055) for row in range(len(self.heading))]
-        return [*heading, Reveal(0.26, 0.5), *arrow_reveals, *node_reveals]
+        nodes = [window for node in node_reveals for window in (node.base, *node.details)]
+        return [*heading, Reveal(0.26, 0.5), *arrow_reveals, *nodes]
 
     def frame(self, progress: tuple[float, ...]) -> Image.Image:
         image = self.paper.copy()
@@ -337,7 +348,7 @@ class Board:
         for arrow in self.arrows:
             _paint_sequence(draw, arrow, _ease(next(state)))
         for node in self.nodes:
-            node.paint(image, draw, next(state))
+            node.paint(image, draw, next(state), (next(state) for _ in node.details))
         return image
 
 
@@ -376,7 +387,7 @@ def render_whiteboard_scene(
     destination: Path, *, title: str, visual_keywords: str, text: str, duration: float, width: int, height: int, index: int,
     storyboard: object = None, narration: Narration | None = None, lead: float = 0,
 ) -> float:
-    """Cue drawings and arrows to scene-local narration, then hold the finished board."""
+    """Cue drawings, details and arrows to the scene-local narration."""
     if not math.isfinite(duration) or duration <= 0 or min(width, height) <= 0:
         raise ValueError("Whiteboard scene requires a positive duration and frame size")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -388,13 +399,16 @@ def render_whiteboard_scene(
     board = Board(size, heading, drawings, [arrow for arrow, _ in links], index)
     windows = board.windows(nodes, [window for _, window in links])
     total_frames = max(1, math.ceil(duration * FPS - 1e-7))
-    moving_frames = min(total_frames, math.ceil(max(window.end for window in windows) * FPS) + 1)
+    moving_frames = min(total_frames, math.ceil(max(window.end for window in windows if window) * FPS) + 1)
+
+    def frame_state(frame: int) -> tuple[float, ...]:
+        return tuple(_phase(frame / FPS, window.start, window.end) if window else 0.0 for window in windows)
 
     def animated() -> Iterable[bytes]:
         last = ()
         pixels = b""
         for frame in range(moving_frames):
-            state = tuple(_phase(frame / FPS, window.start, window.end) for window in windows)
+            state = frame_state(frame)
             if state != last:
                 pixels = board.frame(state).tobytes()
                 last = state
@@ -403,7 +417,7 @@ def render_whiteboard_scene(
     poster = destination.with_suffix(".jpg")
     try:
         _encode(destination, size, animated(), total_frames - moving_frames, duration)
-        board.frame((1.0,) * len(windows)).save(poster, "JPEG", quality=91, subsampling=0)
+        board.frame(frame_state(total_frames - 1)).save(poster, "JPEG", quality=91, subsampling=0)
     except Exception:
         destination.unlink(missing_ok=True)
         poster.unlink(missing_ok=True)

@@ -18,12 +18,19 @@ _ARTICLES = {"a", "an", "the"}
 
 
 @dataclass(frozen=True)
+class Detail:
+    cue: str
+    paths: tuple[PathPoints, ...]
+
+
+@dataclass(frozen=True)
 class Drawing:
     label: str
     cue: str = ""
     paths: tuple[PathPoints, ...] = ()
     position: Point | None = None
     wash: bool = False
+    details: tuple[Detail, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,6 +44,12 @@ class Arrow:
 class Reveal:
     start: float
     end: float
+
+
+@dataclass(frozen=True)
+class DrawingReveal:
+    base: Reveal
+    details: tuple[Reveal | None, ...]
 
 
 def curve(points: PathPoints, steps: int = 18) -> PathPoints:
@@ -118,6 +131,26 @@ def _position(value: object) -> Point | None:
     return None
 
 
+def _strokes(values: object, limit: int) -> tuple[PathPoints, ...]:
+    if not isinstance(values, list):
+        return ()
+    return tuple(path for value in values[:limit] if (path := read_stroke(value)))
+
+
+def _details(values: object) -> tuple[Detail, ...]:
+    if not isinstance(values, list):
+        return ()
+    details = []
+    for row in values[:4]:
+        if not isinstance(row, dict) or not isinstance(row.get("cue"), str):
+            continue
+        cue = row["cue"].strip()[:160]
+        paths = _strokes(row.get("strokes"), 6)
+        if cue and paths:
+            details.append(Detail(cue, paths))
+    return tuple(details)
+
+
 def read_storyboard(raw: object) -> tuple[list[Drawing], list[Arrow]] | None:
     if not isinstance(raw, dict) or not isinstance(raw.get("drawings"), list):
         return None
@@ -131,14 +164,13 @@ def read_storyboard(raw: object) -> tuple[list[Drawing], list[Arrow]] | None:
         key = normalize_word(label)
         if not key or key in labels:
             continue
-        strokes = row.get("strokes")
-        paths = tuple(path for value in strokes[:10] if (path := read_stroke(value))) if isinstance(strokes, list) else ()
+        paths = _strokes(row.get("strokes"), 10)
         cue = row.get("cue")
         indexes[index] = len(drawings)
         labels.add(key)
         drawings.append(Drawing(
             label, cue[:160] if isinstance(cue, str) else "", paths,
-            _position(row.get("position")), row.get("wash") is True,
+            _position(row.get("position")), row.get("wash") is True, _details(row.get("details")),
         ))
 
     if not drawings:
@@ -204,7 +236,7 @@ def reveal_schedule(
     fps: int,
     drawings: list[Drawing],
     arrows: list[Arrow],
-) -> tuple[list[Reveal], list[tuple[Arrow, Reveal]]]:
+) -> tuple[list[DrawingReveal], list[tuple[Arrow, Reveal]]]:
     lead = min(duration, max(0, lead))
     spoken = min(duration - lead, narration.duration) if narration else duration - lead
     words = text.split()
@@ -214,16 +246,20 @@ def reveal_schedule(
     ])
     measured = _PhraseTimes([(word, start) for start, _, word in (narration.words if narration else [])])
 
-    def cue_time(*phrases: str) -> float | None:
+    def cue_time(*phrases: str, allow_gaps: bool = False) -> float | None:
         for phrase in phrases:
             start = measured.find(phrase)
             if start is None:
                 start = estimated.find(phrase)
+            if start is None and allow_gaps:
+                start = measured.find_with_gaps(phrase)
+                if start is None:
+                    start = estimated.find_with_gaps(phrase)
             if start is not None:
                 return lead + min(spoken, max(0, start))
         return None
 
-    # Leave one sampled frame after the reveal begins, even for a late cue.
+    # Leave at least one sampled frame for drawing after a late cue.
     last_frame = max(0, (math.ceil(duration * fps - 1e-7) - 1) / fps)
     last_start = max(0, last_frame - 1 / fps)
 
@@ -233,20 +269,22 @@ def reveal_schedule(
 
     nodes = []
     for index, drawing in enumerate(drawings):
-        start = cue_time(drawing.cue, drawing.label)
+        start = cue_time(drawing.cue, drawing.label, allow_gaps=True)
         if start is None:
             start = lead + spoken * (index + 0.4) / (len(drawings) + 0.6)
-        nodes.append(reveal(start, min(0.65, 0.26 + 0.055 * len(drawing.paths))))
+        base = reveal(start, min(1.2, 0.46 + 0.12 * len(drawing.paths)))
+        details = []
+        for detail in drawing.details:
+            detail_start = cue_time(detail.cue, allow_gaps=True)
+            details.append(
+                reveal(max(base.start + 0.12, detail_start), min(1.1, 0.42 + 0.13 * len(detail.paths)))
+                if detail_start is not None else None
+            )
+        nodes.append(DrawingReveal(base, tuple(details)))
 
     links = []
     for arrow in arrows:
-        start = cue_time(arrow.cue)
-        if start is None:
-            anchor = measured.find_with_gaps(arrow.cue)
-            if anchor is None:
-                anchor = estimated.find_with_gaps(arrow.cue)
-            if anchor is not None:
-                start = lead + min(spoken, max(0, anchor))
+        start = cue_time(arrow.cue, allow_gaps=True)
         if start is not None:
             links.append((arrow, reveal(start, 0.34)))
     return nodes, links

@@ -12,7 +12,7 @@
 ## What you can make
 
 - **Stock footage reels** with clips from Pexels, Pixabay, and Coverr. You can also upload your own footage and start with a blank timeline.
-- **Animated whiteboard explainers** with original drawings generated for each scene. Drawings and optional arrows reveal as the narrator mentions them.
+- **Animated whiteboard explainers** with original drawings generated for each scene. Diagrams build in stages as the narrator explains each detail, and arrows appear when they clarify a connection.
 - **Narrated, captioned videos** with editable captions and a music track you can mix with the voiceover. Local Kokoro narration can supply word timings for captions and drawings.
 - **Vertical, square, or landscape MP4s** with a timeline editor for splitting, trimming, reordering, cropping, resizing, and repositioning clips.
 

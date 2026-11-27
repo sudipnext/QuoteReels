@@ -25,7 +25,9 @@ class TextModelClient:
         if not self._api_key or not self._model:
             raise TextModelError("The text model needs an API key and model ID.")
 
-    def analyze_content(self, prompt: str, *, json_mode: bool = False, max_tokens: int = 1800) -> str:
+    def analyze_content(
+        self, prompt: str, *, json_mode: bool = False, max_tokens: int = 1800, response_timeout: int = 18,
+    ) -> str:
         payload = {
             "model": self._model,
             "messages": [{"role": "user", "content": prompt}],
@@ -40,7 +42,7 @@ class TextModelClient:
             response = requests.post(
                 f"{self._base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {self._api_key}"},
-                json=payload, timeout=(5, 18),
+                json=payload, timeout=(5, response_timeout),
             )
             response.raise_for_status()
             text = (response.json()["choices"][0]["message"].get("content") or "").strip()

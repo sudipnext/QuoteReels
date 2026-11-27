@@ -64,8 +64,12 @@ def _plan(
         try:
             prompt = text if not hint else f"{text}\nPreferred visuals: {hint}"
             raw = generate_reel_script(prompt, tone, target_duration_sec=target, video_mode=video_mode)
-            if raw["scenes"] and all(isinstance(sc, dict) and str(sc.get("voiceover") or "").strip() for sc in raw["scenes"]):
-                return raw, ""
+            scenes = [
+                scene for scene in raw["scenes"]
+                if isinstance(scene, dict) and str(scene.get("voiceover") or "").strip()
+            ]
+            if scenes and (video_mode == "whiteboard" or len(scenes) == len(raw["scenes"])):
+                return {**raw, "scenes": scenes}, ""
         except Exception as exc:
             logger.warning("Idea writing failed: %s", type(exc).__name__)
     if mode == "idea":
@@ -277,7 +281,10 @@ class StudioProjectService:
             durations[0] += opening
             if target_duration_sec is not None:
                 extra = max(0.0, target_duration_sec - sum(durations))
-                if continuous:
+                if video_mode == "whiteboard":
+                    # Treat target length as a planning goal and keep the final reading pause brief.
+                    durations[-1] += min(extra, 0.65)
+                elif continuous:
                     durations[-1] += extra
                 else:
                     durations = [duration + extra / len(durations) for duration in durations]
